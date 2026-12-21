@@ -873,6 +873,75 @@ class FSDPEngine(BaseEngine):
         if self._is_offload_param:
             offload_fsdp_model_to_cpu(self.module)
 
+    def _ensure_model_on_gpu_for_ckpt(self) -> None:
+        origin_module_device = next(self.module.parameters()).device.type
+        if (self._is_offload_param or origin_module_device == "cpu") and not getattr(
+            self, "_uses_fsdp2_cpu_offload_policy", False
+        ):
+            load_fsdp_model_to_gpu(self.module)
+
+    def save_checkpoint_coordinated(
+        self,
+        local_path: str,
+        staging_root: str,
+        run_id: str,
+        attempt_id: str,
+        global_step: int,
+        role: str = "actor",
+        storage_domain: str = "local",
+    ):
+        self._ensure_model_on_gpu_for_ckpt()
+        try:
+            receipt = self.checkpoint_manager.save_checkpoint_coordinated(
+                local_path=local_path,
+                staging_root=staging_root,
+                run_id=run_id,
+                attempt_id=attempt_id,
+                global_step=global_step,
+                role=role,
+                storage_domain=storage_domain,
+            )
+            torch.distributed.barrier()
+            return receipt
+        finally:
+            if self._is_offload_param:
+                offload_fsdp_model_to_cpu(self.module)
+
+    def save_checkpoint_async(
+        self,
+        local_path: str,
+        staging_root: str,
+        run_id: str,
+        attempt_id: str,
+        global_step: int,
+        role: str = "actor",
+        storage_domain: str = "local",
+        max_in_flight_epochs: int = 1,
+    ):
+        self._ensure_model_on_gpu_for_ckpt()
+        try:
+            receipt = self.checkpoint_manager.save_checkpoint_async(
+                local_path=local_path,
+                staging_root=staging_root,
+                run_id=run_id,
+                attempt_id=attempt_id,
+                global_step=global_step,
+                role=role,
+                storage_domain=storage_domain,
+                max_in_flight_epochs=max_in_flight_epochs,
+            )
+            torch.distributed.barrier()
+            return receipt
+        finally:
+            if self._is_offload_param:
+                offload_fsdp_model_to_cpu(self.module)
+
+    def poll_async_saves(self, attempt_ids: list[str]):
+        return self.checkpoint_manager.poll_async_saves(attempt_ids)
+
+    def wait_async_saves(self, attempt_ids: list[str], timeout_s: float = 120.0):
+        return self.checkpoint_manager.wait_async_saves(attempt_ids, timeout_s=timeout_s)
+
     def load_checkpoint(
         self, local_path: str, hdfs_path: Optional[str] = None, del_local_after_load: int = True, **kwargs
     ) -> None:

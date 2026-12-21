@@ -13,13 +13,21 @@
 # limitations under the License.
 
 import copy
+import ctypes
+import gc
 import json
 import logging
 import os
+import threading
+import time
+import traceback
 import warnings
+from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as futures_wait
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from typing import Callable, Generator, Iterator, Optional
+from typing import Any, Callable, Generator, Iterator, Optional
 
 import torch
 import torch.distributed
@@ -31,12 +39,46 @@ from torch.distributed.fsdp._common_utils import clean_tensor_name
 from transformers import PreTrainedTokenizer, ProcessorMixin
 from transformers.dynamic_module_utils import custom_object_save
 
-from verl.utils.distributed.device import is_device_available
+from verl.utils.distributed.device import get_torch_device, is_device_available
 from verl.utils.logger import log_with_rank
 from verl.utils.misc.fs import copy_to_local, is_non_local, local_mkdir_safe
 from verl.utils.tensor.model import convert_weight_keys, copy_generation_config
+from verl.workers.engine.checkpoint_lifecycle import (
+    FileArtifactEntry,
+    SaveStage,
+    WorkerSaveReceipt,
+    compute_file_artifact,
+    fsync_dir,
+    fsync_file,
+)
 from verl.workers.engine.checkpoint_manager import BaseCheckpointManager
 from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp_version, get_fsdp_state_ctx, normalize_peft_param_name
+
+try:
+    from torch.distributed.tensor import DTensor
+except ImportError:  # pragma: no cover
+    DTensor = None  # type: ignore[assignment]
+
+_LIBC_MALLOC_TRIM: Optional[Callable[[int], int]] = None
+try:
+    _libc = ctypes.CDLL("libc.so.6")
+    _trim_fn = getattr(_libc, "malloc_trim", None)
+    if _trim_fn is not None:
+        _trim_fn.argtypes = [ctypes.c_size_t]
+        _trim_fn.restype = ctypes.c_int
+        _LIBC_MALLOC_TRIM = _trim_fn
+except OSError:
+    _LIBC_MALLOC_TRIM = None
+
+
+def _trim_host_heap() -> None:
+    """Return freed multi-MB snapshot buffers to the OS on glibc platforms to prevent RSS creep."""
+    if _LIBC_MALLOC_TRIM is not None:
+        try:
+            _LIBC_MALLOC_TRIM(0)
+        except Exception:
+            pass
+
 
 # Setup logging
 logger = logging.getLogger(__file__)
@@ -129,6 +171,11 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             raise ValueError("Saving 'hf_model' requires `per_tensor_param_fn` to stream the full HF weights.")
         self.per_tensor_param_fn = per_tensor_param_fn
         self.hf_export_dtype = hf_export_dtype
+        self._async_lock = threading.Lock()
+        self._async_executor: Optional[ThreadPoolExecutor] = None
+        self._async_futures: dict[str, Future] = {}
+        self._async_receipts: dict[str, WorkerSaveReceipt] = {}
+        self._copy_stream: Optional[Any] = None
 
     def _to_export_names(self, unwrap_model: torch.nn.Module, names) -> set[str]:
         """Map module FQNs to the HF names ``per_tensor_param_fn`` yields."""
@@ -539,3 +586,387 @@ class FSDPCheckpointManager(BaseCheckpointManager):
 
         if self.rank == 0:
             self.register_checkpoint(local_path, max_ckpt_to_keep)
+
+    def _get_async_executor(self) -> ThreadPoolExecutor:
+        if self._async_executor is None:
+            self._async_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"fsdp_ckpt_r{self.rank}")
+        return self._async_executor
+
+    def _freeze_tensor_to_cpu(self, tensor: torch.Tensor, copy_stream: Optional[Any]) -> torch.Tensor:
+        if DTensor is not None and isinstance(tensor, DTensor):
+            frozen_local = self._freeze_tensor_to_cpu(tensor._local_tensor, copy_stream)
+            return DTensor.__new__(DTensor, frozen_local, tensor._spec, requires_grad=False)
+        if type(tensor).__name__ == "ShardedTensor":
+            return copy.deepcopy(tensor.detach())
+        detached = tensor.detach()
+        if detached.is_cuda:
+            dst = torch.empty(detached.shape, dtype=detached.dtype, device="cpu")
+            if copy_stream is not None:
+                with get_torch_device().stream(copy_stream):
+                    dst.copy_(detached, non_blocking=True)
+            else:
+                dst.copy_(detached, non_blocking=False)
+            return dst
+        # Already on CPU: explicit .clone() prevents aliasing with live CPU parameters/optimizer state.
+        return detached.clone()
+
+    def _freeze_object_to_cpu(self, obj: Any, copy_stream: Optional[Any]) -> Any:
+        if isinstance(obj, torch.Tensor):
+            return self._freeze_tensor_to_cpu(obj, copy_stream)
+        if isinstance(obj, OrderedDict):
+            return OrderedDict((k, self._freeze_object_to_cpu(v, copy_stream)) for k, v in obj.items())
+        if isinstance(obj, dict):
+            return {k: self._freeze_object_to_cpu(v, copy_stream) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [self._freeze_object_to_cpu(v, copy_stream) for v in obj]
+        if isinstance(obj, tuple):
+            return tuple(self._freeze_object_to_cpu(v, copy_stream) for v in obj)
+        if isinstance(obj, (int, float, bool, str, bytes, type(None))):
+            return obj
+        return copy.deepcopy(obj)
+
+    def _capture_frozen_snapshot(self, local_path: str) -> tuple[dict[str, Any], float]:
+        """Synchronously capture an isolated CPU snapshot so training can mutate live state immediately."""
+        t0 = time.monotonic_ns()
+        if self.should_save_model:
+            assert self.model is not None, "model must be provided when checkpoint_contents.save includes ['model']"
+        if self.should_save_optimizer:
+            assert self.optimizer is not None, (
+                "optimizer must be provided when checkpoint_contents.save includes ['optimizer']"
+            )
+
+        use_cuda = is_device_available()
+        copy_stream: Optional[Any] = None
+        if use_cuda:
+            if self._copy_stream is None:
+                self._copy_stream = get_torch_device().Stream()
+            copy_stream = self._copy_stream
+            copy_stream.wait_stream(get_torch_device().current_stream())
+
+        state_dict_cfg = ShardedStateDictConfig(offload_to_cpu=use_cuda)
+        optim_cfg = ShardedOptimStateDictConfig(offload_to_cpu=use_cuda)
+
+        frozen_model: Optional[dict[str, Any]] = None
+        frozen_optim: Optional[dict[str, Any]] = None
+        frozen_extra: Optional[dict[str, Any]] = None
+        hf_meta: Optional[dict[str, Any]] = None
+        fg_hf_paths: list[str] = []
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with get_fsdp_state_ctx(self.model, StateDictType.SHARDED_STATE_DICT, state_dict_cfg, optim_cfg):
+                if self.should_save_model:
+                    raw_model = self.model.state_dict()
+                    if self.should_save_lora_only and self._has_lora():
+                        n_total = len(raw_model)
+                        raw_model = {k: v for k, v in raw_model.items() if "lora_" in k or ".adapter_" in k}
+                        if not raw_model:
+                            raise ValueError(
+                                f"save_lora_only is True and the model has a peft_config, "
+                                f"but no LoRA/adapter parameters were found in the state dict. "
+                                f"Total params checked: {n_total}."
+                            )
+                    frozen_model = self._freeze_object_to_cpu(raw_model, copy_stream)
+                    del raw_model
+                if self.should_save_optimizer:
+                    raw_optim = self.optimizer.state_dict()
+                    frozen_optim = self._freeze_object_to_cpu(raw_optim, copy_stream)
+                    del raw_optim
+                if self.should_save_extra:
+                    raw_extra = {
+                        "lr_scheduler": self.lr_scheduler.state_dict() if self.lr_scheduler is not None else None,
+                        "rng": self.get_rng_state(),
+                    }
+                    frozen_extra = self._freeze_object_to_cpu(raw_extra, copy_stream)
+                    del raw_extra
+
+        if self.should_save_hf_model:
+            hf_dir = os.path.join(local_path, "huggingface")
+            local_mkdir_safe(hf_dir)
+            self._save_hf_weights_from_per_tensor_param(hf_dir)
+            torch.distributed.barrier()
+            if self.rank == 0:
+                for dirpath, _dirnames, filenames in os.walk(hf_dir):
+                    for fname in sorted(filenames):
+                        fpath = os.path.join(dirpath, fname)
+                        fsync_file(fpath)
+                        fg_hf_paths.append(fpath)
+
+        if self.rank == 0:
+            unwrap_model = self.model._fsdp_wrapped_module if fsdp_version(self.model) == 1 else self.model
+            model_config = copy.deepcopy(unwrap_model.config)
+            if self.should_save_hf_model and self.hf_export_dtype is not None:
+                for cfg in (model_config, *(getattr(model_config, k, None) for k in model_config.sub_configs)):
+                    if cfg is not None:
+                        cfg.dtype = self.hf_export_dtype
+            save_obj = unwrap_model.get_base_model() if hasattr(unwrap_model, "get_base_model") else unwrap_model
+            hf_meta = {
+                "model_config": model_config,
+                "can_generate": bool(unwrap_model.can_generate()),
+                "name_or_path": getattr(model_config, "name_or_path", None),
+                "fsdp_version": fsdp_version(self.model),
+                "has_auto_map": hasattr(model_config, "auto_map"),
+                "save_obj": save_obj if hasattr(model_config, "auto_map") else None,
+                "lora_train_meta": copy.deepcopy(self._get_lora_train_meta(unwrap_model)),
+            }
+
+        if copy_stream is not None:
+            copy_event = get_torch_device().Event()
+            copy_event.record(copy_stream)
+            copy_event.synchronize()
+
+        fg_freeze_ms = (time.monotonic_ns() - t0) / 1e6
+        snapshot = {
+            "local_path": local_path,
+            "model": frozen_model,
+            "optimizer": frozen_optim,
+            "extra": frozen_extra,
+            "hf_meta": hf_meta,
+            "fg_hf_paths": fg_hf_paths,
+        }
+        return snapshot, fg_freeze_ms
+
+    def _persist_frozen_snapshot(
+        self,
+        *,
+        snapshot: dict[str, Any],
+        staging_root: str,
+        run_id: str,
+        attempt_id: str,
+        global_step: int,
+        role: str,
+        storage_domain: str,
+        fg_freeze_ms: float,
+        backpressure_ms: float,
+        write_barrier_hook: Optional[Callable[[str, int], None]] = None,
+    ) -> WorkerSaveReceipt:
+        """Pure-CPU background persistence: zero CUDA calls and zero distributed collectives."""
+        local_path = snapshot["local_path"]
+        artifacts: list[FileArtifactEntry] = []
+        stage_label = "persist"
+        try:
+            if write_barrier_hook is not None:
+                write_barrier_hook(attempt_id, self.rank)
+
+            os.makedirs(local_path, exist_ok=True)
+            written_paths: list[str] = list(snapshot.get("fg_hf_paths", ()))
+
+            if snapshot["model"] is not None:
+                stage_label = "persist_model"
+                model_path = os.path.join(local_path, f"model_world_size_{self.world_size}_rank_{self.rank}.pt")
+                torch.save(snapshot["model"], model_path)
+                fsync_file(model_path)
+                written_paths.append(model_path)
+
+            if snapshot["optimizer"] is not None:
+                stage_label = "persist_optimizer"
+                optim_path = os.path.join(local_path, f"optim_world_size_{self.world_size}_rank_{self.rank}.pt")
+                torch.save(snapshot["optimizer"], optim_path)
+                fsync_file(optim_path)
+                written_paths.append(optim_path)
+
+            if snapshot["extra"] is not None:
+                stage_label = "persist_extra"
+                extra_path = os.path.join(local_path, f"extra_state_world_size_{self.world_size}_rank_{self.rank}.pt")
+                torch.save(snapshot["extra"], extra_path)
+                fsync_file(extra_path)
+                written_paths.append(extra_path)
+
+            if self.rank == 0 and snapshot["hf_meta"] is not None:
+                stage_label = "persist_metadata"
+                hf_meta = snapshot["hf_meta"]
+                hf_dir = os.path.join(local_path, "huggingface")
+                os.makedirs(hf_dir, exist_ok=True)
+                model_config = hf_meta["model_config"]
+                if hf_meta["can_generate"] and hf_meta["name_or_path"]:
+                    copy_generation_config(hf_meta["name_or_path"], hf_dir)
+                if hasattr(model_config, "auto_map") and None in model_config.auto_map:
+                    model_config.auto_map = {k: v for k, v in model_config.auto_map.items() if k is not None}
+                model_config.save_pretrained(hf_dir)
+                if self.processing_class is not None:
+                    self.processing_class.save_pretrained(hf_dir)
+                if hf_meta["has_auto_map"] and hf_meta["save_obj"] is not None:
+                    custom_object_save(hf_meta["save_obj"], hf_dir, config=model_config)
+
+                fsdp_config_path = os.path.join(local_path, "fsdp_config.json")
+                fsdp_config = FSDPConfig(FSDP_version=hf_meta["fsdp_version"], world_size=self.world_size)
+                with open(fsdp_config_path, "w", encoding="utf-8") as f:
+                    json.dump(asdict(fsdp_config), f, indent=4)
+                    f.flush()
+                    os.fsync(f.fileno())
+                written_paths.append(fsdp_config_path)
+
+                if hf_meta["lora_train_meta"] is not None:
+                    lora_meta_path = os.path.join(local_path, "lora_train_meta.json")
+                    with open(lora_meta_path, "w", encoding="utf-8") as f:
+                        json.dump(hf_meta["lora_train_meta"], f, ensure_ascii=False, indent=4)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    written_paths.append(lora_meta_path)
+
+                for dirpath, _dirnames, filenames in os.walk(hf_dir):
+                    for fname in sorted(filenames):
+                        fpath = os.path.join(dirpath, fname)
+                        if fpath not in written_paths:
+                            fsync_file(fpath)
+                            written_paths.append(fpath)
+                fsync_dir(hf_dir)
+
+            fsync_dir(local_path)
+            seen: set[str] = set()
+            for p in written_paths:
+                if p not in seen:
+                    seen.add(p)
+                    artifacts.append(compute_file_artifact(p, staging_root))
+
+            receipt = WorkerSaveReceipt(
+                run_id=run_id,
+                attempt_id=attempt_id,
+                global_step=global_step,
+                role=role,
+                rank=self.rank,
+                world_size=self.world_size,
+                storage_domain=storage_domain,
+                stage=SaveStage.PERSISTED,
+                files=tuple(artifacts),
+                fg_freeze_ms=fg_freeze_ms,
+                backpressure_ms=backpressure_ms,
+                persisted_ts_ns=time.monotonic_ns(),
+            )
+        except Exception as exc:
+            receipt = WorkerSaveReceipt(
+                run_id=run_id,
+                attempt_id=attempt_id,
+                global_step=global_step,
+                role=role,
+                rank=self.rank,
+                world_size=self.world_size,
+                storage_domain=storage_domain,
+                stage=SaveStage.FAILED,
+                files=(),
+                fg_freeze_ms=fg_freeze_ms,
+                backpressure_ms=backpressure_ms,
+                persisted_ts_ns=time.monotonic_ns(),
+                error_type=type(exc).__name__,
+                error_message=str(exc),
+                remote_traceback=traceback.format_exc(),
+                failed_stage=stage_label,
+            )
+        finally:
+            snapshot.clear()
+            gc.collect()
+            _trim_host_heap()
+
+        with self._async_lock:
+            self._async_receipts[attempt_id] = receipt
+        return receipt
+
+    def save_checkpoint_coordinated(
+        self,
+        *,
+        local_path: str,
+        staging_root: str,
+        run_id: str,
+        attempt_id: str,
+        global_step: int,
+        role: str = "actor",
+        storage_domain: str = "local",
+    ) -> WorkerSaveReceipt:
+        """Synchronous save into coordinator staging dir with fsync + checksum, no worker-side GC."""
+        self.previous_global_step = global_step
+        snapshot, fg_freeze_ms = self._capture_frozen_snapshot(local_path)
+        return self._persist_frozen_snapshot(
+            snapshot=snapshot,
+            staging_root=staging_root,
+            run_id=run_id,
+            attempt_id=attempt_id,
+            global_step=global_step,
+            role=role,
+            storage_domain=storage_domain,
+            fg_freeze_ms=fg_freeze_ms,
+            backpressure_ms=0.0,
+        )
+
+    def save_checkpoint_async(
+        self,
+        *,
+        local_path: str,
+        staging_root: str,
+        run_id: str,
+        attempt_id: str,
+        global_step: int,
+        role: str = "actor",
+        storage_domain: str = "local",
+        max_in_flight_epochs: int = 1,
+        write_barrier_hook: Optional[Callable[[str, int], None]] = None,
+    ) -> WorkerSaveReceipt:
+        """Two-stage async save: foreground SOURCE_FROZEN snapshot + background CPU-only serialization/fsync."""
+        self.previous_global_step = global_step
+
+        # Enforce max_in_flight_epochs backpressure BEFORE allocating the next CPU snapshot.
+        bp_t0 = time.monotonic_ns()
+        while True:
+            with self._async_lock:
+                active = [f for f in self._async_futures.values() if not f.done()]
+            if len(active) < max(1, max_in_flight_epochs):
+                break
+            futures_wait([active[0]])
+        backpressure_ms = (time.monotonic_ns() - bp_t0) / 1e6
+
+        snapshot, fg_freeze_ms = self._capture_frozen_snapshot(local_path)
+        frozen_receipt = WorkerSaveReceipt(
+            run_id=run_id,
+            attempt_id=attempt_id,
+            global_step=global_step,
+            role=role,
+            rank=self.rank,
+            world_size=self.world_size,
+            storage_domain=storage_domain,
+            stage=SaveStage.SOURCE_FROZEN,
+            fg_freeze_ms=fg_freeze_ms,
+            backpressure_ms=backpressure_ms,
+        )
+        with self._async_lock:
+            self._async_receipts[attempt_id] = frozen_receipt
+            executor = self._get_async_executor()
+            fut = executor.submit(
+                self._persist_frozen_snapshot,
+                snapshot=snapshot,
+                staging_root=staging_root,
+                run_id=run_id,
+                attempt_id=attempt_id,
+                global_step=global_step,
+                role=role,
+                storage_domain=storage_domain,
+                fg_freeze_ms=fg_freeze_ms,
+                backpressure_ms=backpressure_ms,
+                write_barrier_hook=write_barrier_hook,
+            )
+            self._async_futures[attempt_id] = fut
+        return frozen_receipt
+
+    def poll_async_saves(self, attempt_ids: list[str]) -> list[WorkerSaveReceipt]:
+        """O(1) non-blocking status read; never joins, never touches CUDA or collectives."""
+        results: list[WorkerSaveReceipt] = []
+        with self._async_lock:
+            for aid in attempt_ids:
+                fut = self._async_futures.get(aid)
+                if fut is not None and fut.done():
+                    self._async_futures.pop(aid, None)
+                rec = self._async_receipts.get(aid)
+                if rec is not None:
+                    results.append(rec)
+        return results
+
+    def wait_async_saves(self, attempt_ids: list[str], timeout_s: Optional[float] = None) -> list[WorkerSaveReceipt]:
+        """Wait up to timeout_s for specified attempt futures; timeout never invalidates or reuses buffers."""
+        with self._async_lock:
+            futs = [self._async_futures[aid] for aid in attempt_ids if aid in self._async_futures]
+        if futs:
+            futures_wait(futs, timeout=timeout_s)
+        return self.poll_async_saves(attempt_ids)
+
+    def close_async_writer(self, wait: bool = True) -> None:
+        if self._async_executor is not None:
+            self._async_executor.shutdown(wait=wait)
+            self._async_executor = None
