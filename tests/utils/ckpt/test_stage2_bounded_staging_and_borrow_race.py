@@ -18,11 +18,22 @@ from __future__ import annotations
 
 import multiprocessing as mp
 import os
+import socket
+import subprocess
+import sys
 import threading
 from pathlib import Path
 
 import pytest
 import torch
+import torch.distributed as dist
+from omegaconf import OmegaConf
+from tokenizers import Tokenizer as HfCoreTokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import fully_shard
+from transformers import AutoModelForCausalLM, PreTrainedTokenizerFast, Qwen2Config, Qwen2ForCausalLM
 
 from verl.workers.engine.bounded_staging import (
     IsolatedSpawnWriter,
@@ -34,8 +45,10 @@ from verl.workers.engine.checkpoint_lifecycle import (
     CheckpointCoordinator,
     ParticipantPlan,
     SaveStage,
+    WorkerSaveReceipt,
     read_commit_manifest,
 )
+from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
 
 
 def _tensor_bytes(t: torch.Tensor) -> bytes:
@@ -238,3 +251,307 @@ def test_borrow_cow_fallback_preserves_snapshot_without_blocking_mutator():
     t.zero_()
     assert _tensor_bytes(lease.tensor) == expected
     reg.release_lease(lease)
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _make_tiny_qwen_cfg() -> Qwen2Config:
+    return Qwen2Config(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        architectures=["Qwen2ForCausalLM"],
+    )
+
+
+def _make_synthetic_tok() -> PreTrainedTokenizerFast:
+    vocab = {"<unk>": 0, "<pad>": 1, "<bos>": 2, "<eos>": 3}
+    for i in range(4, 128):
+        vocab[f"tok_{i}"] = i
+    backend = HfCoreTokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
+    backend.pre_tokenizer = Whitespace()
+    return PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        unk_token="<unk>",
+        pad_token="<pad>",
+        bos_token="<bos>",
+        eos_token="<eos>",
+    )
+
+
+def _fsdp2_spawn_save_worker(rank: int, world_size: int, port: int, work_dir: str, out_q: mp.Queue) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", rank=rank, world_size=world_size)
+    mgr: FSDPCheckpointManager | None = None
+    coord: CheckpointCoordinator | None = None
+    try:
+        mesh = init_device_mesh("cuda", (world_size,), mesh_dim_names=("fsdp",))
+        torch.manual_seed(777)
+        model = Qwen2ForCausalLM(_make_tiny_qwen_cfg()).to(dtype=torch.bfloat16, device="cuda")
+        for layer in model.model.layers:
+            fully_shard(layer, mesh=mesh)
+        fully_shard(model, mesh=mesh)
+
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        sched = torch.optim.lr_scheduler.StepLR(opt, step_size=1, gamma=0.9)
+
+        torch.manual_seed(100 + rank)
+        for _ in range(2):
+            inp = torch.randint(0, 128, (2, 8), device="cuda")
+            model(input_ids=inp, labels=inp).loss.backward()
+            opt.step()
+            opt.zero_grad()
+            sched.step()
+        torch.cuda.synchronize()
+
+        from verl.workers.engine.fsdp.utils.fsdp_utils import get_fsdp_full_state_dict
+
+        full_ref = get_fsdp_full_state_dict(model, offload_to_cpu=True, rank0_only=True)
+        if rank == 0:
+            torch.save(full_ref, os.path.join(work_dir, "full_ref_weights.pt"))
+        del full_ref
+
+        cfg = OmegaConf.create(
+            {
+                "save_contents": ["model", "optimizer", "extra"],
+                "load_contents": ["model", "optimizer", "extra"],
+                "async_save": True,
+                "coordinated_commit": True,
+                "use_spawn_writer": True,
+                "staging_budget_mb": 256,
+                "writer_nice": 19,
+                "use_offload_borrow": True,
+            }
+        )
+        mgr = FSDPCheckpointManager(
+            model=model,
+            optimizer=opt,
+            lr_scheduler=sched,
+            processing_class=_make_synthetic_tok(),
+            checkpoint_config=cfg,
+        )
+
+        # 1) Save synchronous reference
+        sync_root = os.path.join(work_dir, "sync_ref")
+        sync_actor = os.path.join(sync_root, "global_step_1", "actor")
+        os.makedirs(sync_actor, exist_ok=True)
+        sync_rec = mgr.save_checkpoint_coordinated(
+            local_path=sync_actor,
+            staging_root=os.path.join(sync_root, "global_step_1"),
+            run_id="s2_sync",
+            attempt_id="s2_sync_1",
+            global_step=1,
+            role="actor",
+        )
+        assert sync_rec.stage == SaveStage.PERSISTED
+
+        # 2) Save via PR #2 IsolatedSpawnWriter + bounded memfd staging
+        async_root = os.path.join(work_dir, "spawn_async")
+        pinfo_box: list = [None]
+        if rank == 0:
+            coord = CheckpointCoordinator(async_root, run_id="s2_spawn", max_ckpt_to_keep=2)
+            parts = [
+                ParticipantPlan(
+                    role="actor",
+                    rank=r,
+                    world_size=world_size,
+                    backend="fsdp2_pt",
+                    saved_contents=("model", "optimizer", "extra"),
+                    required_files=(
+                        f"actor/model_world_size_{world_size}_rank_{r}.pt",
+                        f"actor/optim_world_size_{world_size}_rank_{r}.pt",
+                        f"actor/extra_state_world_size_{world_size}_rank_{r}.pt",
+                        *(("actor/fsdp_config.json",) if r == 0 else ()),
+                    ),
+                    shared_file_owner=(r == 0),
+                )
+                for r in range(world_size)
+            ]
+            plan, stg = coord.create_attempt(1, parts, artifact_kind="resumable_train")
+            pinfo_box[0] = {"run_id": plan.run_id, "attempt_id": plan.attempt_id, "staging_dir": stg}
+        dist.broadcast_object_list(pinfo_box, src=0)
+        pinfo = pinfo_box[0]
+
+        frozen = mgr.save_checkpoint_async(
+            local_path=os.path.join(pinfo["staging_dir"], "actor"),
+            staging_root=pinfo["staging_dir"],
+            run_id=pinfo["run_id"],
+            attempt_id=pinfo["attempt_id"],
+            global_step=1,
+            role="actor",
+        )
+        assert frozen.stage == SaveStage.SOURCE_FROZEN
+        assert mgr._spawn_writer is not None
+        writer_pid = mgr._spawn_writer.writer_pid
+        writer_nice = mgr._spawn_writer.writer_nice
+        assert writer_pid != os.getpid()
+        assert writer_nice == 19
+
+        # Immediately mutate live GPU weights & optimizer state after SOURCE_FROZEN!
+        with torch.no_grad():
+            for p in model.parameters():
+                p.add_(9.5)
+        for st in opt.state.values():
+            for v in st.values():
+                if isinstance(v, torch.Tensor):
+                    v.add_(5.0)
+        torch.cuda.synchronize()
+
+        persisted = mgr.wait_async_saves([pinfo["attempt_id"]], timeout_s=120)[0]
+        assert persisted.stage == SaveStage.PERSISTED, persisted
+        gathered = [None for _ in range(world_size)]
+        dist.all_gather_object(gathered, persisted.to_dict())
+        if rank == 0:
+            assert coord is not None
+            stage = None
+            for rd in gathered:
+                stage = coord.record_receipt(WorkerSaveReceipt.from_dict(rd))
+            assert stage == SaveStage.COMMITTED
+            assert read_commit_manifest(os.path.join(async_root, "global_step_1")) is not None
+        dist.barrier()
+        out_q.put({"ok": True, "rank": rank, "writer_pid": writer_pid, "writer_nice": writer_nice})
+    except BaseException as exc:  # noqa: BLE001
+        import traceback
+
+        out_q.put({"ok": False, "rank": rank, "error": f"{exc}\n{traceback.format_exc()}"})
+    finally:
+        if mgr is not None:
+            mgr.close_async_writer()
+        if coord is not None:
+            coord.close()
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def _fsdp2_spawn_restore_worker(rank: int, world_size: int, port: int, work_dir: str, out_q: mp.Queue) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", rank=rank, world_size=world_size)
+    try:
+        mesh = init_device_mesh("cuda", (world_size,), mesh_dim_names=("fsdp",))
+
+        def _load_one(actor_dir: str):
+            torch.manual_seed(9999)
+            m = Qwen2ForCausalLM(_make_tiny_qwen_cfg()).to(dtype=torch.bfloat16, device="cuda")
+            for layer in m.model.layers:
+                fully_shard(layer, mesh=mesh)
+            fully_shard(m, mesh=mesh)
+            o = torch.optim.AdamW(m.parameters(), lr=1e-3)
+            s = torch.optim.lr_scheduler.StepLR(o, step_size=1, gamma=0.9)
+            c = OmegaConf.create(
+                {"save_contents": ["model", "optimizer", "extra"], "load_contents": ["model", "optimizer", "extra"]}
+            )
+            FSDPCheckpointManager(model=m, optimizer=o, lr_scheduler=s, checkpoint_config=c).load_checkpoint(actor_dir)
+            return m, o, s
+
+        m_sync, o_sync, _ = _load_one(os.path.join(work_dir, "sync_ref", "global_step_1", "actor"))
+        m_spawn, o_spawn, _ = _load_one(os.path.join(work_dir, "spawn_async", "global_step_1", "actor"))
+
+        # Bit-exact parameter comparison across all local DTensor shards
+        for (kn, ps), (_, pa) in zip(
+            sorted(m_sync.named_parameters()), sorted(m_spawn.named_parameters()), strict=True
+        ):
+            ls = ps.to_local() if hasattr(ps, "to_local") else ps
+            la = pa.to_local() if hasattr(pa, "to_local") else pa
+            assert _tensor_bytes(ls) == _tensor_bytes(la), f"Param mismatch at {kn}"
+
+        # Bit-exact optimizer state comparison
+        sd_s = o_sync.state_dict()
+        sd_a = o_spawn.state_dict()
+        assert sd_s["param_groups"] == sd_a["param_groups"]
+        assert set(sd_s["state"].keys()) == set(sd_a["state"].keys())
+        for k in sd_s["state"]:
+            for sk in sd_s["state"][k]:
+                vs, va = sd_s["state"][k][sk], sd_a["state"][k][sk]
+                if isinstance(vs, torch.Tensor):
+                    vs_l = vs.to_local() if hasattr(vs, "to_local") else vs
+                    va_l = va.to_local() if hasattr(va, "to_local") else va
+                    assert _tensor_bytes(vs_l) == _tensor_bytes(va_l), f"Optim mismatch at {k}.{sk}"
+
+        # 1 real non-zero grad step produces identical post-step weights
+        torch.manual_seed(555 + rank)
+        inp = torch.randint(0, 128, (2, 8), device="cuda")
+        m_sync(input_ids=inp, labels=inp).loss.backward()
+        o_sync.step()
+        m_spawn(input_ids=inp, labels=inp).loss.backward()
+        o_spawn.step()
+        for (kn, ps), (_, pa) in zip(
+            sorted(m_sync.named_parameters()), sorted(m_spawn.named_parameters()), strict=True
+        ):
+            ls = ps.to_local() if hasattr(ps, "to_local") else ps
+            la = pa.to_local() if hasattr(pa, "to_local") else pa
+            assert _tensor_bytes(ls) == _tensor_bytes(la), f"Post-step mismatch at {kn}"
+
+        dist.barrier()
+        out_q.put({"ok": True, "rank": rank})
+    except BaseException as exc:  # noqa: BLE001
+        import traceback
+
+        out_q.put({"ok": False, "rank": rank, "error": f"{exc}\n{traceback.format_exc()}"})
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires >= 2 CUDA GPUs")
+def test_fsdp2_2gpu_spawn_writer_live_mutation_byte_exact_and_model_merger(tmp_path: Path):
+    work_dir = str(tmp_path / "fsdp2_spawn_fidelity")
+    os.makedirs(work_dir, exist_ok=True)
+    ctx = mp.get_context("spawn")
+
+    port1 = _find_free_port()
+    q1: mp.Queue = ctx.Queue()
+    p1s = [ctx.Process(target=_fsdp2_spawn_save_worker, args=(r, 2, port1, work_dir, q1)) for r in range(2)]
+    for p in p1s:
+        p.start()
+    for p in p1s:
+        p.join(timeout=180)
+        assert p.exitcode == 0
+    for _ in range(2):
+        res = q1.get(timeout=10)
+        assert res["ok"], res.get("error")
+
+    port2 = _find_free_port()
+    q2: mp.Queue = ctx.Queue()
+    p2s = [ctx.Process(target=_fsdp2_spawn_restore_worker, args=(r, 2, port2, work_dir, q2)) for r in range(2)]
+    for p in p2s:
+        p.start()
+    for p in p2s:
+        p.join(timeout=180)
+        assert p.exitcode == 0
+    for _ in range(2):
+        res = q2.get(timeout=10)
+        assert res["ok"], res.get("error")
+
+    # Verify unmodified verl.model_merger exports PR #2 spawn-written checkpoint bit-exact!
+    merged_dir = os.path.join(work_dir, "merged_hf")
+    cmd = [
+        sys.executable,
+        "-m",
+        "verl.model_merger",
+        "merge",
+        "--backend",
+        "fsdp",
+        "--local_dir",
+        os.path.join(work_dir, "spawn_async", "global_step_1", "actor"),
+        "--target_dir",
+        merged_dir,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"model_merger failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    merged_model = AutoModelForCausalLM.from_pretrained(merged_dir, dtype=torch.bfloat16)
+    ref_sd = torch.load(os.path.join(work_dir, "full_ref_weights.pt"), map_location="cpu", weights_only=False)
+    merged_sd = merged_model.state_dict()
+    assert set(ref_sd.keys()) == set(merged_sd.keys())
+    for k in sorted(ref_sd.keys()):
+        assert _tensor_bytes(ref_sd[k]) == _tensor_bytes(merged_sd[k]), f"model_merger mismatch on {k}"

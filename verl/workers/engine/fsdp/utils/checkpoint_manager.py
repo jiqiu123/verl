@@ -176,6 +176,8 @@ class FSDPCheckpointManager(BaseCheckpointManager):
         self._async_futures: dict[str, Future] = {}
         self._async_receipts: dict[str, WorkerSaveReceipt] = {}
         self._copy_stream: Optional[Any] = None
+        self._spawn_writer: Any = None
+        self._borrow_registry: Any = None
 
     def _to_export_names(self, unwrap_model: torch.nn.Module, names) -> set[str]:
         """Map module FQNs to the HF names ``per_tensor_param_fn`` yields."""
@@ -887,6 +889,165 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             backpressure_ms=0.0,
         )
 
+    def _get_spawn_writer(self, *, staging_budget_mb: Optional[int] = None, writer_nice: int = 19):
+        if self._spawn_writer is None:
+            from verl.workers.engine.bounded_staging import (
+                IsolatedSpawnWriter,
+                NodeMemoryAdmissionController,
+                OffloadBorrowRegistry,
+            )
+
+            budget_mb = staging_budget_mb
+            if budget_mb is None and self.checkpoint_config is not None:
+                budget_mb = self.checkpoint_config.get("staging_budget_mb", None)
+            if budget_mb is None:
+                # Default 64 GiB max pool with 256 MiB cold-start pool for bounded staging
+                max_bytes = 64 * 1024 * 1024 * 1024
+                init_bytes = 256 * 1024 * 1024
+            else:
+                max_bytes = max(64, int(budget_mb)) * 1024 * 1024
+                init_bytes = min(max_bytes, 256 * 1024 * 1024)
+
+            admission = NodeMemoryAdmissionController(
+                initial_pool_bytes=init_bytes,
+                max_pool_bytes=max_bytes,
+                headroom_bytes=256 * 1024 * 1024,
+            )
+            self._spawn_writer = IsolatedSpawnWriter(admission=admission, nice_value=writer_nice)
+            if self._borrow_registry is None:
+                self._borrow_registry = OffloadBorrowRegistry(allow_cow_fallback=True)
+        return self._spawn_writer
+
+    def _save_checkpoint_async_spawn(
+        self,
+        *,
+        local_path: str,
+        staging_root: str,
+        run_id: str,
+        attempt_id: str,
+        global_step: int,
+        role: str,
+        storage_domain: str,
+        max_in_flight_epochs: int,
+        staging_budget_mb: Optional[int],
+        writer_nice: int,
+        use_offload_borrow: bool,
+    ) -> WorkerSaveReceipt:
+        """PR #2 opt-in async save via bounded memfd staging & isolated spawn writer subprocess."""
+        writer = self._get_spawn_writer(staging_budget_mb=staging_budget_mb, writer_nice=writer_nice)
+        epoch_wait_ms = writer.wait_for_slot(max_in_flight_epochs)
+        freeze_start_ns = time.monotonic_ns()
+
+        if self.should_save_model:
+            assert self.model is not None, "model must be provided when checkpoint_contents.save includes ['model']"
+        if self.should_save_optimizer:
+            assert self.optimizer is not None, (
+                "optimizer must be provided when checkpoint_contents.save includes ['optimizer']"
+            )
+
+        use_cuda = is_device_available() and torch.cuda.is_available()
+        copy_stream: Optional[torch.cuda.Stream] = None
+        if use_cuda:
+            if self._copy_stream is None:
+                self._copy_stream = torch.cuda.Stream()
+            copy_stream = self._copy_stream
+            copy_stream.wait_stream(torch.cuda.current_stream())
+
+        state_dict_cfg = ShardedStateDictConfig(offload_to_cpu=use_cuda)
+        optim_cfg = ShardedOptimStateDictConfig(offload_to_cpu=use_cuda)
+
+        artifacts: list[tuple[str, str, Any]] = []
+        prewritten_paths: list[str] = []
+        json_files: list[tuple[str, Any]] = []
+
+        os.makedirs(local_path, exist_ok=True)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with get_fsdp_state_ctx(self.model, StateDictType.SHARDED_STATE_DICT, state_dict_cfg, optim_cfg):
+                if self.should_save_model:
+                    raw_model = self.model.state_dict()
+                    if self.should_save_lora_only and self._has_lora():
+                        raw_model = {k: v for k, v in raw_model.items() if "lora_" in k or ".adapter_" in k}
+                    model_path = os.path.join(local_path, f"model_world_size_{self.world_size}_rank_{self.rank}.pt")
+                    artifacts.append(("persist_model", model_path, raw_model))
+                if self.should_save_optimizer:
+                    raw_optim = self.optimizer.state_dict()
+                    optim_path = os.path.join(local_path, f"optim_world_size_{self.world_size}_rank_{self.rank}.pt")
+                    artifacts.append(("persist_optimizer", optim_path, raw_optim))
+                if self.should_save_extra:
+                    raw_extra = {
+                        "lr_scheduler": self.lr_scheduler.state_dict() if self.lr_scheduler is not None else None,
+                        "rng": self.get_rng_state(),
+                    }
+                    extra_path = os.path.join(
+                        local_path, f"extra_state_world_size_{self.world_size}_rank_{self.rank}.pt"
+                    )
+                    artifacts.append(("persist_extra", extra_path, raw_extra))
+
+        if self.should_save_hf_model:
+            hf_dir = os.path.join(local_path, "huggingface")
+            local_mkdir_safe(hf_dir)
+            self._save_hf_weights_from_per_tensor_param(hf_dir)
+            torch.distributed.barrier()
+
+        if self.rank == 0:
+            unwrap_model = self.model._fsdp_wrapped_module if fsdp_version(self.model) == 1 else self.model
+            model_config = copy.deepcopy(unwrap_model.config)
+            if self.should_save_hf_model and self.hf_export_dtype is not None:
+                for cfg in (model_config, *(getattr(model_config, k, None) for k in model_config.sub_configs)):
+                    if cfg is not None:
+                        cfg.dtype = self.hf_export_dtype
+            hf_dir = os.path.join(local_path, "huggingface")
+            os.makedirs(hf_dir, exist_ok=True)
+            if unwrap_model.can_generate() and getattr(model_config, "name_or_path", None):
+                copy_generation_config(model_config.name_or_path, hf_dir)
+            if hasattr(model_config, "auto_map") and None in model_config.auto_map:
+                model_config.auto_map = {k: v for k, v in model_config.auto_map.items() if k is not None}
+            model_config.save_pretrained(hf_dir)
+            if self.processing_class is not None:
+                self.processing_class.save_pretrained(hf_dir)
+            if hasattr(model_config, "auto_map"):
+                save_obj = unwrap_model.get_base_model() if hasattr(unwrap_model, "get_base_model") else unwrap_model
+                custom_object_save(save_obj, hf_dir, config=model_config)
+            for dirpath, _dirnames, filenames in os.walk(hf_dir):
+                for fname in sorted(filenames):
+                    fpath = os.path.join(dirpath, fname)
+                    fsync_file(fpath)
+                    prewritten_paths.append(fpath)
+            fsync_dir(hf_dir)
+
+            fsdp_config = FSDPConfig(FSDP_version=fsdp_version(self.model), world_size=self.world_size)
+            json_files.append((os.path.join(local_path, "fsdp_config.json"), asdict(fsdp_config)))
+            lora_meta = self._get_lora_train_meta(unwrap_model)
+            if lora_meta is not None:
+                json_files.append((os.path.join(local_path, "lora_train_meta.json"), lora_meta))
+
+        borrow_reg = self._borrow_registry if use_offload_borrow else None
+        frozen_receipt = writer.submit_epoch_artifacts(
+            artifacts=artifacts,
+            local_path=local_path,
+            staging_root=staging_root,
+            run_id=run_id,
+            attempt_id=attempt_id,
+            global_step=global_step,
+            role=role,
+            rank=self.rank,
+            world_size=self.world_size,
+            storage_domain=storage_domain,
+            copy_stream=copy_stream,
+            borrow_registry=borrow_reg,
+            prewritten_paths=prewritten_paths,
+            json_files=json_files,
+            epoch_wait_ms=epoch_wait_ms,
+            freeze_start_ns=freeze_start_ns,
+        )
+        artifacts.clear()
+        gc.collect()
+        _trim_host_heap()
+        with self._async_lock:
+            self._async_receipts[attempt_id] = frozen_receipt
+        return frozen_receipt
+
     def save_checkpoint_async(
         self,
         *,
@@ -899,9 +1060,40 @@ class FSDPCheckpointManager(BaseCheckpointManager):
         storage_domain: str = "local",
         max_in_flight_epochs: int = 1,
         write_barrier_hook: Optional[Callable[[str, int], None]] = None,
+        use_spawn_writer: Optional[bool] = None,
+        staging_budget_mb: Optional[int] = None,
+        writer_nice: Optional[int] = None,
+        use_offload_borrow: Optional[bool] = None,
     ) -> WorkerSaveReceipt:
         """Two-stage async save: foreground SOURCE_FROZEN snapshot + background CPU-only serialization/fsync."""
         self.previous_global_step = global_step
+
+        cfg_spawn = (
+            bool(self.checkpoint_config.get("use_spawn_writer", False))
+            if self.checkpoint_config is not None
+            else False
+        )
+        spawn_enabled = cfg_spawn if use_spawn_writer is None else bool(use_spawn_writer)
+        if spawn_enabled and write_barrier_hook is None:
+            cfg_nice = int(self.checkpoint_config.get("writer_nice", 19)) if self.checkpoint_config is not None else 19
+            cfg_borrow = (
+                bool(self.checkpoint_config.get("use_offload_borrow", False))
+                if self.checkpoint_config is not None
+                else False
+            )
+            return self._save_checkpoint_async_spawn(
+                local_path=local_path,
+                staging_root=staging_root,
+                run_id=run_id,
+                attempt_id=attempt_id,
+                global_step=global_step,
+                role=role,
+                storage_domain=storage_domain,
+                max_in_flight_epochs=max_in_flight_epochs,
+                staging_budget_mb=staging_budget_mb,
+                writer_nice=cfg_nice if writer_nice is None else int(writer_nice),
+                use_offload_borrow=cfg_borrow if use_offload_borrow is None else bool(use_offload_borrow),
+            )
 
         # Enforce max_in_flight_epochs backpressure BEFORE allocating the next CPU snapshot.
         bp_t0 = time.monotonic_ns()
@@ -947,6 +1139,10 @@ class FSDPCheckpointManager(BaseCheckpointManager):
 
     def poll_async_saves(self, attempt_ids: list[str]) -> list[WorkerSaveReceipt]:
         """O(1) non-blocking status read; never joins, never touches CUDA or collectives."""
+        if self._spawn_writer is not None:
+            for rec in self._spawn_writer.poll(attempt_ids):
+                with self._async_lock:
+                    self._async_receipts[rec.attempt_id] = rec
         results: list[WorkerSaveReceipt] = []
         with self._async_lock:
             for aid in attempt_ids:
@@ -960,6 +1156,10 @@ class FSDPCheckpointManager(BaseCheckpointManager):
 
     def wait_async_saves(self, attempt_ids: list[str], timeout_s: Optional[float] = None) -> list[WorkerSaveReceipt]:
         """Wait up to timeout_s for specified attempt futures; timeout never invalidates or reuses buffers."""
+        if self._spawn_writer is not None:
+            for rec in self._spawn_writer.wait(attempt_ids, timeout_s=timeout_s or 120.0):
+                with self._async_lock:
+                    self._async_receipts[rec.attempt_id] = rec
         with self._async_lock:
             futs = [self._async_futures[aid] for aid in attempt_ids if aid in self._async_futures]
         if futs:
@@ -967,6 +1167,9 @@ class FSDPCheckpointManager(BaseCheckpointManager):
         return self.poll_async_saves(attempt_ids)
 
     def close_async_writer(self, wait: bool = True) -> None:
+        if self._spawn_writer is not None:
+            self._spawn_writer.close()
+            self._spawn_writer = None
         if self._async_executor is not None:
             self._async_executor.shutdown(wait=wait)
             self._async_executor = None

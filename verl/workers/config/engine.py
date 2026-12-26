@@ -75,6 +75,10 @@ class CheckpointConfig(BaseConfig):
     async_error_policy: str = "fail_fast"
     max_in_flight_epochs: int = 1
     drain_timeout_s: float = 120.0
+    use_spawn_writer: bool = False
+    staging_budget_mb: Optional[int] = None
+    writer_nice: int = 19
+    use_offload_borrow: bool = False
     strict: bool = True
     save_lora_only: bool = False
 
