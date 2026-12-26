@@ -22,6 +22,7 @@ import socket
 import subprocess
 import sys
 import threading
+from collections import OrderedDict
 from pathlib import Path
 
 import pytest
@@ -555,3 +556,256 @@ def test_fsdp2_2gpu_spawn_writer_live_mutation_byte_exact_and_model_merger(tmp_p
     assert set(ref_sd.keys()) == set(merged_sd.keys())
     for k in sorted(ref_sd.keys()):
         assert _tensor_bytes(ref_sd[k]) == _tensor_bytes(merged_sd[k]), f"model_merger mismatch on {k}"
+
+
+def test_stage2b_streaming_ring_bounded_multi_chunk_and_reuse(tmp_path: Path):
+    """Stage 2B gate: stream >4 MiB mixed-dtype state through a 1 MiB (2x512 KiB) reusable memfd ring."""
+    root_dir = str(tmp_path / "stage2b_ring_root")
+    os.makedirs(root_dir, exist_ok=True)
+
+    torch.manual_seed(2027)
+    # 16 tensors x 256 KiB = 4 MiB total (4x larger than the entire 1 MiB staging budget!)
+    live_model = OrderedDict((f"layer_{i}.weight", torch.randn(256, 512, dtype=torch.bfloat16)) for i in range(16))
+    live_optim = {
+        "state": {
+            i: {
+                "exp_avg": torch.randn(256, 256, dtype=torch.float32),
+                "step": torch.tensor(float(i + 1), dtype=torch.float32),
+            }
+            for i in range(4)
+        },
+        "param_groups": [{"lr": 1e-5}],
+        "empty_tensor": torch.empty((0, 4), dtype=torch.bfloat16),
+    }
+    ep1_model_bytes = {k: _tensor_bytes(v) for k, v in live_model.items()}
+    ep1_optim_bytes = {i: _tensor_bytes(live_optim["state"][i]["exp_avg"]) for i in range(4)}
+
+    slot_bytes = 512 * 1024  # 512 KiB per ring slot
+    max_pool_bytes = 2 * slot_bytes  # 1 MiB max staging budget (strictly < 4 MiB model + 1 MiB optim!)
+    admission = NodeMemoryAdmissionController(
+        initial_pool_bytes=slot_bytes,
+        max_pool_bytes=max_pool_bytes,
+        headroom_bytes=0,
+        memory_probe_fn=lambda: (100 * 1024 * 1024, 1000 * 1024 * 1024),
+    )
+    borrow_reg = OffloadBorrowRegistry(allow_cow_fallback=False)
+
+    ctx = mp.get_context("spawn")
+    writer_entered = ctx.Event()
+    writer_release = ctx.Event()
+    writer = IsolatedSpawnWriter(
+        admission=admission,
+        nice_value=19,
+        barrier_entered_event=writer_entered,
+        barrier_release_event=writer_release,
+        ring_slot_bytes=slot_bytes,
+        enable_cuda_host_pin=False,
+    )
+    coord = CheckpointCoordinator(root_path=root_dir, run_id="s2b_ring", max_ckpt_to_keep=2)
+    try:
+        participants = [
+            ParticipantPlan(
+                role="actor",
+                rank=0,
+                world_size=1,
+                backend="fsdp2_pt",
+                saved_contents=("model", "optimizer"),
+                required_files=(
+                    "actor/model_world_size_1_rank_0.pt",
+                    "actor/optim_world_size_1_rank_0.pt",
+                ),
+            )
+        ]
+
+        # Epoch 1 with paused writer: chunk 3 MUST backpressure until writer resumes!
+        plan1, stg1 = coord.create_attempt(1, participants, artifact_kind="resumable_train")
+        ep1_done = threading.Event()
+        ep1_box: list = []
+
+        def _submit_ep1():
+            rec = writer.submit_epoch_artifacts_streaming(
+                artifacts=[
+                    ("persist_model", os.path.join(stg1, "actor", "model_world_size_1_rank_0.pt"), live_model),
+                    ("persist_optimizer", os.path.join(stg1, "actor", "optim_world_size_1_rank_0.pt"), live_optim),
+                ],
+                local_path=os.path.join(stg1, "actor"),
+                staging_root=stg1,
+                run_id=plan1.run_id,
+                attempt_id=plan1.attempt_id,
+                global_step=1,
+                role="actor",
+                borrow_registry=borrow_reg,
+            )
+            ep1_box.append(rec)
+            ep1_done.set()
+
+        t1 = threading.Thread(target=_submit_ep1)
+        t1.start()
+        assert writer_entered.wait(timeout=15), "Spawn writer did not enter streaming chunk handler"
+        assert not ep1_done.wait(timeout=0.05), "Multi-chunk stream failed to backpressure under 1 MiB budget!"
+        assert admission.peak_reserved_bytes <= max_pool_bytes
+
+        writer_release.set()
+        assert ep1_done.wait(timeout=30), "Epoch 1 did not finish streaming after barrier release"
+        t1.join(timeout=5)
+        assert ep1_box[0].stage == SaveStage.SOURCE_FROZEN
+        assert ep1_box[0].backpressure_ms > 0.0
+
+        # Mutate ALL live tensors immediately after SOURCE_FROZEN!
+        for k in live_model:
+            live_model[k].mul_(-2.0).add_(3.0)
+        for i in range(4):
+            live_optim["state"][i]["exp_avg"].fill_(float(100 + i))
+        ep2_model_bytes = {k: _tensor_bytes(v) for k, v in live_model.items()}
+        ep2_optim_bytes = {i: _tensor_bytes(live_optim["state"][i]["exp_avg"]) for i in range(4)}
+
+        recs1 = writer.wait([plan1.attempt_id], timeout_s=30)
+        assert len(recs1) == 1 and recs1[0].stage == SaveStage.PERSISTED, recs1
+        assert coord.record_receipt(recs1[0]) == SaveStage.COMMITTED
+
+        slots_after_ep1 = writer.ring_slots_created
+        assert 1 <= slots_after_ep1 <= 2
+        assert writer.ring_peak_slot_bytes <= max_pool_bytes
+        assert admission.peak_reserved_bytes <= max_pool_bytes
+        assert writer.ring_chunks_streamed >= 10
+        assert borrow_reg.borrow_count >= 20
+
+        # Epoch 2: warm ring reuse MUST allocate 0 new slots!
+        plan2, stg2 = coord.create_attempt(2, participants, artifact_kind="resumable_train")
+        frozen2 = writer.submit_epoch_artifacts_streaming(
+            artifacts=[
+                ("persist_model", os.path.join(stg2, "actor", "model_world_size_1_rank_0.pt"), live_model),
+                ("persist_optimizer", os.path.join(stg2, "actor", "optim_world_size_1_rank_0.pt"), live_optim),
+            ],
+            local_path=os.path.join(stg2, "actor"),
+            staging_root=stg2,
+            run_id=plan2.run_id,
+            attempt_id=plan2.attempt_id,
+            global_step=2,
+            role="actor",
+            borrow_registry=borrow_reg,
+        )
+        assert frozen2.stage == SaveStage.SOURCE_FROZEN
+        recs2 = writer.wait([plan2.attempt_id], timeout_s=30)
+        assert len(recs2) == 1 and recs2[0].stage == SaveStage.PERSISTED, recs2
+        assert coord.record_receipt(recs2[0]) == SaveStage.COMMITTED
+        assert writer.ring_slots_created == slots_after_ep1, "Epoch 2 failed to reuse warm memfd ring slots!"
+
+        # Verify BOTH standard .pt files load cleanly via unmodified torch.load bit-exact!
+        ep1_actor = os.path.join(root_dir, "global_step_1", "actor")
+        ep2_actor = os.path.join(root_dir, "global_step_2", "actor")
+        m1 = torch.load(os.path.join(ep1_actor, "model_world_size_1_rank_0.pt"), weights_only=False)
+        o1 = torch.load(os.path.join(ep1_actor, "optim_world_size_1_rank_0.pt"), weights_only=False)
+        m2 = torch.load(os.path.join(ep2_actor, "model_world_size_1_rank_0.pt"), weights_only=False)
+        o2 = torch.load(os.path.join(ep2_actor, "optim_world_size_1_rank_0.pt"), weights_only=False)
+
+        assert type(m1) is OrderedDict and type(m2) is OrderedDict
+        for k, exp in ep1_model_bytes.items():
+            assert _tensor_bytes(m1[k]) == exp
+            assert _tensor_bytes(m2[k]) == ep2_model_bytes[k]
+        for i, exp in ep1_optim_bytes.items():
+            assert _tensor_bytes(o1["state"][i]["exp_avg"]) == exp
+            assert _tensor_bytes(o2["state"][i]["exp_avg"]) == ep2_optim_bytes[i]
+            assert float(o1["state"][i]["step"].item()) == float(i + 1)
+        assert o1["empty_tensor"].shape == (0, 4) and o1["empty_tensor"].dtype == torch.bfloat16
+        assert o1["param_groups"] == [{"lr": 1e-5}]
+    finally:
+        coord.close()
+        writer.close()
+
+
+def _gloo_streaming_dtensor_worker(port: int, work_dir: str, out_q: mp.Queue) -> None:
+    try:
+        from torch.distributed.tensor import DTensor, Shard
+
+        os.environ["MASTER_ADDR"] = "127.0.0.1"
+        os.environ["MASTER_PORT"] = str(port)
+        os.environ["RANK"] = "0"
+        os.environ["WORLD_SIZE"] = "1"
+        dist.init_process_group("gloo", rank=0, world_size=1)
+        mesh = init_device_mesh("cpu", (1,))
+
+        torch.manual_seed(77)
+        locals_m = [torch.randn(128, 256, dtype=torch.bfloat16) for _ in range(6)]
+        dt_model = OrderedDict((f"w_{i}", DTensor.from_local(t, mesh, [Shard(0)])) for i, t in enumerate(locals_m))
+        expected_bytes = {f"w_{i}": _tensor_bytes(t) for i, t in enumerate(locals_m)}
+
+        # Tight 128 KiB slot x 2 = 256 KiB budget for 384 KiB of DTensors!
+        slot_bytes = 128 * 1024
+        admission = NodeMemoryAdmissionController(
+            initial_pool_bytes=slot_bytes,
+            max_pool_bytes=2 * slot_bytes,
+            headroom_bytes=0,
+            memory_probe_fn=lambda: (50 * 1024 * 1024, 1000 * 1024 * 1024),
+        )
+        writer = IsolatedSpawnWriter(
+            admission=admission,
+            nice_value=19,
+            ring_slot_bytes=slot_bytes,
+            enable_cuda_host_pin=False,
+        )
+        coord = CheckpointCoordinator(root_path=work_dir, run_id="s2b_dtensor", max_ckpt_to_keep=2)
+        try:
+            participants = [
+                ParticipantPlan(
+                    role="actor",
+                    rank=0,
+                    world_size=1,
+                    backend="fsdp2_pt",
+                    saved_contents=("model",),
+                    required_files=("actor/model_world_size_1_rank_0.pt",),
+                )
+            ]
+            plan, stg = coord.create_attempt(1, participants, artifact_kind="resumable_train")
+            frozen = writer.submit_epoch_artifacts_streaming(
+                artifacts=[("persist_model", os.path.join(stg, "actor", "model_world_size_1_rank_0.pt"), dt_model)],
+                local_path=os.path.join(stg, "actor"),
+                staging_root=stg,
+                run_id=plan.run_id,
+                attempt_id=plan.attempt_id,
+                global_step=1,
+                role="actor",
+            )
+            assert frozen.stage == SaveStage.SOURCE_FROZEN
+            # Mutate live DTensors immediately after SOURCE_FROZEN!
+            for t in locals_m:
+                t.zero_()
+            recs = writer.wait([plan.attempt_id], timeout_s=30)
+            assert len(recs) == 1 and recs[0].stage == SaveStage.PERSISTED, recs
+            assert coord.record_receipt(recs[0]) == SaveStage.COMMITTED
+
+            loaded = torch.load(
+                os.path.join(work_dir, "global_step_1", "actor", "model_world_size_1_rank_0.pt"),
+                weights_only=False,
+            )
+            assert type(loaded) is OrderedDict
+            for k, exp in expected_bytes.items():
+                assert isinstance(loaded[k], DTensor)
+                assert _tensor_bytes(loaded[k]._local_tensor) == exp
+                assert loaded[k]._spec.placements == dt_model[k]._spec.placements
+            assert admission.peak_reserved_bytes <= 2 * slot_bytes
+        finally:
+            coord.close()
+            writer.close()
+        out_q.put({"ok": True})
+    except BaseException as exc:  # noqa: BLE001
+        import traceback
+
+        out_q.put({"ok": False, "error": f"{exc}\n{traceback.format_exc()}"})
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def test_stage2b_streaming_dtensor_roundtrip_without_writer_dist_init(tmp_path: Path):
+    """Stage 2B gate: stream real DTensors through tight memfd ring & spawn writer with zero dist init in child."""
+    work_dir = str(tmp_path / "stage2b_dtensor_root")
+    os.makedirs(work_dir, exist_ok=True)
+    ctx = mp.get_context("spawn")
+    q: mp.Queue = ctx.Queue()
+    p = ctx.Process(target=_gloo_streaming_dtensor_worker, args=(_find_free_port(), work_dir, q))
+    p.start()
+    p.join(timeout=60)
+    assert p.exitcode == 0
+    res = q.get(timeout=10)
+    assert res["ok"], res.get("error")

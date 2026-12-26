@@ -32,11 +32,15 @@ from __future__ import annotations
 import copy
 import ctypes
 import gc
+import glob
+import io
 import json
 import mmap
 import multiprocessing as mp
 import os
 import pickle
+import queue
+import sys
 import tempfile
 import threading
 import time
@@ -47,6 +51,7 @@ from multiprocessing import reduction
 from typing import Any, Callable, Optional
 
 import torch
+import torch.serialization as _torch_ser
 
 from verl.workers.engine.checkpoint_lifecycle import (
     FileArtifactEntry,
@@ -77,12 +82,46 @@ def read_cgroup_v2_memory_stats(cgroup_dir: str = "/sys/fs/cgroup") -> dict[str,
         except (OSError, ValueError):
             return None
 
+    def _read_stat_field(field_name: str) -> Optional[int]:
+        stat_path = os.path.join(cgroup_dir, "memory.stat")
+        try:
+            with open(stat_path, encoding="utf-8") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) == 2 and parts[0] == field_name:
+                        return int(parts[1])
+        except (OSError, ValueError):
+            pass
+        return None
+
+    cur = _read_int("memory.current")
+    inactive_file = _read_stat_field("inactive_file")
+    shmem = _read_stat_field("shmem")
+    working_set = max(0, cur - inactive_file) if (cur is not None and inactive_file is not None) else cur
+
     return {
-        "current_bytes": _read_int("memory.current"),
+        "current_bytes": cur,
+        "working_set_bytes": working_set,
+        "inactive_file_bytes": inactive_file,
+        "shmem_bytes": shmem,
         "max_bytes": _read_int("memory.max"),
         "high_bytes": _read_int("memory.high"),
         "peak_bytes": _read_int("memory.peak"),
     }
+
+
+def _drop_file_page_cache(path: str) -> None:
+    """Best-effort POSIX_FADV_DONTNEED after fsync so write-once checkpoints do not bloat cgroup page cache."""
+    if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_DONTNEED"):
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
 
 
 def read_host_mem_available_bytes() -> Optional[int]:
@@ -160,7 +199,8 @@ class NodeMemoryAdmissionController:
                 return cur / lim, max(0, lim - cur)
             return None, None
         stats = read_cgroup_v2_memory_stats(self.cgroup_dir)
-        cur, lim = stats["current_bytes"], stats["max_bytes"]
+        cur = stats["working_set_bytes"] if stats["working_set_bytes"] is not None else stats["current_bytes"]
+        lim = stats["max_bytes"]
         if cur is not None and lim is not None and lim > 0:
             return cur / lim, max(0, lim - cur)
         avail = read_host_mem_available_bytes()
@@ -363,6 +403,282 @@ class _MemfdTensorRef:
     dtensor_spec_bytes: Optional[bytes] = None
 
 
+@dataclass(frozen=True)
+class _StreamTensorRef:
+    """Placeholder in streamed .pt skeleton referencing a PyTorchFileWriter data/<key> entry."""
+
+    storage_key: str
+    dtype: str
+    shape: tuple[int, ...]
+    stride: tuple[int, ...]
+    numel: int
+    nbytes: int
+    dtensor_spec: Any = None
+
+
+class _CudaHostPinHelper:
+    """Best-effort libcudart cudaHostRegister/cudaHostUnregister helper for pinned memfd DMA."""
+
+    def __init__(self) -> None:
+        self._loaded = False
+        self._cudart: Any = None
+
+    def _ensure_loaded(self) -> Any:
+        if self._loaded:
+            return self._cudart
+        self._loaded = True
+        candidates = ["libcudart.so", "libcudart.so.12"]
+        py_prefix = os.path.dirname(os.path.dirname(sys.executable))
+        candidates.extend(glob.glob(os.path.join(py_prefix, "lib", "**", "libcudart.so*"), recursive=True))
+        for lib in candidates:
+            try:
+                cdll = ctypes.CDLL(lib)
+                cdll.cudaHostRegister.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]
+                cdll.cudaHostRegister.restype = ctypes.c_int
+                cdll.cudaHostUnregister.argtypes = [ctypes.c_void_p]
+                cdll.cudaHostUnregister.restype = ctypes.c_int
+                self._cudart = cdll
+                break
+            except OSError:
+                continue
+        return self._cudart
+
+    def pin(self, ptr: int, nbytes: int) -> bool:
+        if ptr == 0 or nbytes <= 0:
+            return False
+        if not (torch.cuda.is_available() and torch.cuda.is_initialized()):
+            return False
+        cdll = self._ensure_loaded()
+        if cdll is None:
+            return False
+        try:
+            # cudaHostRegisterPortable = 1
+            rc = cdll.cudaHostRegister(ctypes.c_void_p(ptr), ctypes.c_size_t(nbytes), 1)
+            return rc == 0
+        except OSError:
+            return False
+
+    def unpin(self, ptr: int) -> None:
+        if ptr == 0 or self._cudart is None:
+            return
+        try:
+            self._cudart.cudaHostUnregister(ctypes.c_void_p(ptr))
+        except OSError:
+            pass
+
+
+_CUDA_HOST_PIN = _CudaHostPinHelper()
+
+
+@dataclass
+class _RingSlot:
+    """Pre-faulted, optionally CUDA-pinned reusable anonymous memfd ring buffer slot."""
+
+    slot_id: int
+    fd: int
+    mm: mmap.mmap
+    mm_u8: Optional[torch.Tensor]
+    capacity: int
+    cuda_pinned: bool = False
+    pin_ptr: int = 0
+    in_use: bool = False
+
+
+class _StreamStorageProxy:
+    """Pickle persistent_id placeholder emitting standard PyTorch TypedStorage headers."""
+
+    def __init__(self, key: str, dtype: torch.dtype, numel: int):
+        self.key = key
+        self.dtype = dtype
+        self.numel = numel
+        self.storage_type = getattr(torch, torch.empty(0, dtype=dtype)._typed_storage()._pickle_storage_type())
+
+
+class _StreamTensorProxy:
+    """Zero-RAM pickle proxy emitting exact torch._utils._rebuild_tensor_v2 bytecode."""
+
+    def __init__(self, sproxy: _StreamStorageProxy, shape: tuple[int, ...], stride: tuple[int, ...]):
+        self.sproxy = sproxy
+        self.shape = shape
+        self.stride = stride
+
+    def __reduce_ex__(self, protocol):
+        return (
+            torch._utils._rebuild_tensor_v2,
+            (self.sproxy, 0, self.shape, self.stride, False, OrderedDict()),
+        )
+
+
+class _StreamDTensorProxy:
+    """Zero-RAM pickle proxy emitting native PyTorch DTensor wrapper bytecode without dist init."""
+
+    def __init__(self, local_proxy: _StreamTensorProxy, spec: Any, dtype: torch.dtype):
+        self.local_proxy = local_proxy
+        self.spec = spec
+        self.dtype = dtype
+
+    def __reduce_ex__(self, protocol):
+        if DTensor is None:
+            raise RuntimeError("DTensor unavailable in spawn writer process")
+        meta_local = torch.empty(self.local_proxy.shape, dtype=self.dtype, device="meta")
+        dt_meta = DTensor.__new__(DTensor, meta_local, self.spec, requires_grad=False)
+        rebuild_fn, (func, cls, args, state) = dt_meta.__reduce_ex__(protocol)
+        fixed_args = tuple(torch.device("cpu") if isinstance(a, torch.device) else a for a in args)
+        new_dict = dict(state[1])
+        new_dict["_local_tensor"] = self.local_proxy
+        new_dict["_spec"] = self.spec
+        return (rebuild_fn, (func, cls, fixed_args, (state[0], new_dict)))
+
+
+def _reconstruct_stream_proxy_tree(skeleton: Any) -> Any:
+    """Convert _StreamTensorRef skeleton into zero-RAM pickle proxies for streaming .pt writing."""
+    if isinstance(skeleton, _StreamTensorRef):
+        dt = _DTYPE_BY_NAME[skeleton.dtype]
+        sproxy = _StreamStorageProxy(skeleton.storage_key, dt, skeleton.numel)
+        tproxy = _StreamTensorProxy(sproxy, skeleton.shape, skeleton.stride)
+        if skeleton.dtensor_spec is not None:
+            return _StreamDTensorProxy(tproxy, skeleton.dtensor_spec, dt)
+        return tproxy
+    if isinstance(skeleton, OrderedDict):
+        return OrderedDict((k, _reconstruct_stream_proxy_tree(v)) for k, v in skeleton.items())
+    if isinstance(skeleton, dict):
+        return {k: _reconstruct_stream_proxy_tree(v) for k, v in skeleton.items()}
+    if isinstance(skeleton, list):
+        return [_reconstruct_stream_proxy_tree(v) for v in skeleton]
+    if isinstance(skeleton, tuple):
+        return tuple(_reconstruct_stream_proxy_tree(v) for v in skeleton)
+    return skeleton
+
+
+def _has_sharded_tensor(obj: Any) -> bool:
+    if isinstance(obj, torch.Tensor):
+        return type(obj).__name__ == "ShardedTensor"
+    if isinstance(obj, dict):
+        return any(_has_sharded_tensor(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return any(_has_sharded_tensor(v) for v in obj)
+    return False
+
+
+def _build_stream_plan(
+    obj: Any,
+    borrow_prefix: str = "",
+) -> tuple[bytes, list[tuple[str, str, torch.Tensor, int]], int]:
+    """Walk state_dict without copying tensor bytes; return (skeleton_bytes, tensor_entries, next_key_idx)."""
+    entries: list[tuple[str, str, torch.Tensor, int]] = []
+    key_idx = 0
+
+    def _visit(node: Any, path: str) -> Any:
+        nonlocal key_idx
+        if DTensor is not None and isinstance(node, DTensor):
+            local_t = node._local_tensor.detach()
+            if not local_t.is_contiguous():
+                local_t = local_t.contiguous()
+            nbytes = local_t.numel() * local_t.element_size()
+            key = str(key_idx)
+            key_idx += 1
+            entries.append((key, path, local_t, nbytes))
+            return _StreamTensorRef(
+                storage_key=key,
+                dtype=_dtype_to_name(local_t.dtype),
+                shape=tuple(local_t.shape),
+                stride=tuple(local_t.stride()),
+                numel=local_t.numel(),
+                nbytes=nbytes,
+                dtensor_spec=node._spec,
+            )
+        if isinstance(node, torch.Tensor):
+            t = node.detach()
+            if not t.is_contiguous():
+                t = t.contiguous()
+            nbytes = t.numel() * t.element_size()
+            key = str(key_idx)
+            key_idx += 1
+            entries.append((key, path, t, nbytes))
+            return _StreamTensorRef(
+                storage_key=key,
+                dtype=_dtype_to_name(t.dtype),
+                shape=tuple(t.shape),
+                stride=tuple(t.stride()),
+                numel=t.numel(),
+                nbytes=nbytes,
+                dtensor_spec=None,
+            )
+        if isinstance(node, OrderedDict):
+            return OrderedDict((k, _visit(v, f"{path}.{k}")) for k, v in node.items())
+        if isinstance(node, dict):
+            return {k: _visit(v, f"{path}.{k}") for k, v in node.items()}
+        if isinstance(node, list):
+            return [_visit(v, f"{path}[{i}]") for i, v in enumerate(node)]
+        if isinstance(node, tuple):
+            return tuple(_visit(v, f"{path}[{i}]") for i, v in enumerate(node))
+        if isinstance(node, (int, float, bool, str, bytes, type(None))):
+            return node
+        return copy.deepcopy(node)
+
+    skeleton = _visit(obj, borrow_prefix or "root")
+    return pickle.dumps(skeleton), entries, key_idx
+
+
+def _finalize_streaming_pt(
+    writer: Any,
+    skeleton_bytes: bytes,
+    next_key_idx: int,
+    save_path: str,
+) -> None:
+    """Write standard PyTorch .pt metadata/data.pkl and fsync an open PyTorchFileWriter."""
+    skeleton = pickle.loads(skeleton_bytes)
+    proxy_tree = _reconstruct_stream_proxy_tree(skeleton)
+
+    key_counter = [next_key_idx]
+    extra_storages: dict[str, Any] = {}
+    extra_id_map: dict[int, str] = {}
+
+    class _StreamPickler(pickle.Pickler):
+        def persistent_id(self, o):
+            if isinstance(o, _StreamStorageProxy):
+                return ("storage", o.storage_type, o.key, "cpu", o.numel)
+            if isinstance(o, torch.storage.TypedStorage) or torch.is_storage(o):
+                if isinstance(o, torch.storage.TypedStorage):
+                    storage = o._untyped_storage
+                    st_cls = getattr(torch, o._pickle_storage_type())
+                    numel = o._size()
+                else:
+                    storage = o
+                    st_cls = torch.UntypedStorage
+                    numel = storage.nbytes()
+                cdata = storage._cdata
+                if cdata not in extra_id_map:
+                    k = str(key_counter[0])
+                    key_counter[0] += 1
+                    extra_id_map[cdata] = k
+                    extra_storages[k] = storage
+                return ("storage", st_cls, extra_id_map[cdata], "cpu", numel)
+            return None
+
+    buf = io.BytesIO()
+    _StreamPickler(buf, protocol=2).dump(proxy_tree)
+    pkl_bytes = buf.getvalue()
+
+    for k, st in extra_storages.items():
+        nb = st.nbytes()
+        if nb > 0:
+            writer.write_record(f"data/{k}", st, nb)
+        else:
+            writer.write_record(f"data/{k}", b"", 0)
+
+    writer.write_record("data.pkl", pkl_bytes, len(pkl_bytes))
+    writer.write_record(".format_version", "1", 1)
+    align = str(_torch_ser._get_storage_alignment())
+    writer.write_record(".storage_alignment", align, len(align))
+    writer.write_record("byteorder", sys.byteorder, len(sys.byteorder))
+    writer.write_end_of_file()
+    extra_storages.clear()
+    del writer, proxy_tree, skeleton
+    fsync_file(save_path)
+    _drop_file_page_cache(save_path)
+
+
 def estimate_tree_tensor_bytes(obj: Any) -> int:
     """Compute exact byte footprint of all tensor leaves (including DTensor local shards)."""
     if DTensor is not None and isinstance(obj, DTensor):
@@ -553,76 +869,248 @@ def _spawn_writer_loop(
 
     epoch_written_paths: dict[str, list[str]] = {}
     epoch_errors: dict[str, tuple[str, str, str, str]] = {}
+    ring_slots: dict[int, tuple[int, mmap.mmap, int]] = {}
+    active_streams: dict[str, tuple[Any, str, str]] = {}
 
-    while True:
-        msg = cmd_conn.recv()
-        if msg is None or msg.get("type") == "SHUTDOWN":
-            break
+    # Drain AF_UNIX socketpair asynchronously in a lightweight reader thread so large
+    # FINISH_STREAM_ARTIFACT skeletons NEVER block parent send() on slow NVMe I/O!
+    inbox: queue.Queue[tuple[Optional[dict[str, Any]], Optional[int]]] = queue.Queue()
 
-        mtype = msg.get("type")
-
-        if mtype == "WRITE_ARTIFACT":
-            fd = reduction.recv_handle(cmd_conn)
-            attempt_id = msg["attempt_id"]
-            grant_id = msg["grant_id"]
-            total_bytes = msg["total_bytes"]
-            save_path = msg["save_path"]
-            stage_label = msg["stage_label"]
-            skeleton_bytes = msg["skeleton_bytes"]
-
+    def _inbox_reader() -> None:
+        while True:
             try:
-                if barrier_entered_event is not None:
-                    barrier_entered_event.set()
-                if barrier_release_event is not None:
-                    barrier_release_event.wait(timeout=120)
+                m = cmd_conn.recv()
+            except (EOFError, OSError):
+                inbox.put((None, None))
+                break
+            if m is None or m.get("type") == "SHUTDOWN":
+                inbox.put((m, None))
+                break
+            mt = m.get("type")
+            fd_recv: Optional[int] = None
+            if mt in ("REGISTER_SLOT", "WRITE_ARTIFACT", "WRITE_MEMFD"):
+                fd_recv = reduction.recv_handle(cmd_conn)
+            inbox.put((m, fd_recv))
 
+    reader_th = threading.Thread(target=_inbox_reader, daemon=True)
+    reader_th.start()
+
+    try:
+        while True:
+            msg, recv_fd = inbox.get()
+            if msg is None or msg.get("type") == "SHUTDOWN":
+                break
+
+            mtype = msg.get("type")
+
+            if mtype == "REGISTER_SLOT":
+                assert recv_fd is not None
+                fd = recv_fd
+                slot_id = int(msg["slot_id"])
+                capacity = int(msg["capacity"])
+                mm = mmap.mmap(fd, capacity, access=mmap.ACCESS_WRITE)
+                ring_slots[slot_id] = (fd, mm, capacity)
+                continue
+
+            if mtype == "UNREGISTER_SLOT":
+                slot_id = int(msg["slot_id"])
+                slot_entry = ring_slots.pop(slot_id, None)
+                if slot_entry is not None:
+                    sfd, smm, _ = slot_entry
+                    gc.collect()
+                    smm.close()
+                    os.close(sfd)
+                continue
+
+            if mtype == "START_STREAM_ARTIFACT":
+                attempt_id = msg["attempt_id"]
+                artifact_id = msg["artifact_id"]
+                save_path = msg["save_path"]
+                stage_label = msg["stage_label"]
                 if attempt_id not in epoch_errors:
-                    mm = mmap.mmap(fd, total_bytes, access=mmap.ACCESS_WRITE)
-                    reconstructed = None
-                    skeleton = None
                     try:
-                        skeleton = pickle.loads(skeleton_bytes)
-                        reconstructed = _reconstruct_tree_from_memfd(skeleton, mm)
                         os.makedirs(os.path.dirname(save_path), exist_ok=True)
-                        torch.save(reconstructed, save_path)
-                        fsync_file(save_path)
-                    finally:
+                        pt_writer = torch._C.PyTorchFileWriter(save_path)
+                        active_streams[artifact_id] = (pt_writer, save_path, stage_label)
+                    except Exception as exc:  # noqa: BLE001
+                        epoch_errors.setdefault(
+                            attempt_id,
+                            (type(exc).__name__, str(exc), traceback.format_exc(), stage_label),
+                        )
+                continue
+
+            if mtype == "WRITE_STREAM_CHUNK":
+                attempt_id = msg["attempt_id"]
+                artifact_id = msg["artifact_id"]
+                slot_id = int(msg["slot_id"])
+                grant_id = int(msg["grant_id"])
+                entries = msg["entries"]
+                try:
+                    if barrier_entered_event is not None:
+                        barrier_entered_event.set()
+                    if barrier_release_event is not None:
+                        barrier_release_event.wait(timeout=120)
+
+                    stream_info = active_streams.get(artifact_id)
+                    if attempt_id not in epoch_errors and stream_info is not None:
+                        pt_writer, _save_path, stage_label = stream_info
+                        _sfd, smm, _cap = ring_slots[slot_id]
+                        for storage_key, offset, nbytes in entries:
+                            if nbytes > 0:
+                                t_u8 = torch.frombuffer(smm, dtype=torch.uint8, count=nbytes, offset=offset)
+                                try:
+                                    pt_writer.write_record(f"data/{storage_key}", t_u8.untyped_storage(), nbytes)
+                                finally:
+                                    del t_u8
+                            else:
+                                pt_writer.write_record(f"data/{storage_key}", b"", 0)
+                except Exception as exc:  # noqa: BLE001
+                    stage_lbl = active_streams[artifact_id][2] if artifact_id in active_streams else "stream_chunk"
+                    epoch_errors.setdefault(
+                        attempt_id,
+                        (type(exc).__name__, str(exc), traceback.format_exc(), stage_lbl),
+                    )
+                finally:
+                    cmd_conn.send({"type": "SLOT_FREE", "slot_id": slot_id, "grant_id": grant_id})
+                continue
+
+            if mtype == "FINISH_STREAM_ARTIFACT":
+                attempt_id = msg["attempt_id"]
+                artifact_id = msg["artifact_id"]
+                skeleton_bytes = msg["skeleton_bytes"]
+                next_key_idx = int(msg["next_key_idx"])
+                empty_keys = msg.get("empty_keys", ())
+                stream_info = active_streams.pop(artifact_id, None)
+                if stream_info is not None:
+                    pt_writer, save_path, stage_label = stream_info
+                    try:
+                        if attempt_id not in epoch_errors:
+                            for ek in empty_keys:
+                                pt_writer.write_record(f"data/{ek}", b"", 0)
+                            _finalize_streaming_pt(pt_writer, skeleton_bytes, next_key_idx, save_path)
+                            epoch_written_paths.setdefault(attempt_id, []).append(save_path)
+                        else:
+                            del pt_writer
+                    except Exception as exc:  # noqa: BLE001
+                        epoch_errors.setdefault(
+                            attempt_id,
+                            (type(exc).__name__, str(exc), traceback.format_exc(), stage_label),
+                        )
+                continue
+
+            if mtype == "WRITE_ARTIFACT":
+                assert recv_fd is not None
+                fd = recv_fd
+                attempt_id = msg["attempt_id"]
+                grant_id = msg["grant_id"]
+                total_bytes = msg["total_bytes"]
+                save_path = msg["save_path"]
+                stage_label = msg["stage_label"]
+                skeleton_bytes = msg["skeleton_bytes"]
+
+                try:
+                    if barrier_entered_event is not None:
+                        barrier_entered_event.set()
+                    if barrier_release_event is not None:
+                        barrier_release_event.wait(timeout=120)
+
+                    if attempt_id not in epoch_errors:
+                        mm = mmap.mmap(fd, total_bytes, access=mmap.ACCESS_WRITE)
                         reconstructed = None
                         skeleton = None
-                        gc.collect()
-                        mm.close()
-                    epoch_written_paths.setdefault(attempt_id, []).append(save_path)
-            except Exception as exc:  # noqa: BLE001
-                epoch_errors.setdefault(
-                    attempt_id,
-                    (type(exc).__name__, str(exc), traceback.format_exc(), stage_label),
-                )
-            finally:
-                os.close(fd)
-                gc.collect()
-                cmd_conn.send({"type": "ARTIFACT_DONE", "attempt_id": attempt_id, "grant_id": grant_id})
+                        try:
+                            skeleton = pickle.loads(skeleton_bytes)
+                            reconstructed = _reconstruct_tree_from_memfd(skeleton, mm)
+                            os.makedirs(os.path.dirname(save_path), exist_ok=True)
+                            torch.save(reconstructed, save_path)
+                            fsync_file(save_path)
+                        finally:
+                            reconstructed = None
+                            skeleton = None
+                            gc.collect()
+                            mm.close()
+                        epoch_written_paths.setdefault(attempt_id, []).append(save_path)
+                except Exception as exc:  # noqa: BLE001
+                    epoch_errors.setdefault(
+                        attempt_id,
+                        (type(exc).__name__, str(exc), traceback.format_exc(), stage_label),
+                    )
+                finally:
+                    os.close(fd)
+                    gc.collect()
+                    cmd_conn.send({"type": "ARTIFACT_DONE", "attempt_id": attempt_id, "grant_id": grant_id})
 
-        elif mtype == "FINALIZE_EPOCH":
-            attempt_id = msg["attempt_id"]
-            local_path = msg["local_path"]
-            staging_root = msg["staging_root"]
-            run_id = msg["run_id"]
-            global_step = msg["global_step"]
-            role = msg["role"]
-            rank = msg["rank"]
-            world_size = msg["world_size"]
-            storage_domain = msg["storage_domain"]
-            fg_freeze_ms = msg["fg_freeze_ms"]
-            backpressure_ms = msg["backpressure_ms"]
-            prewritten_paths = list(msg.get("prewritten_paths", ()))
-            json_files = msg.get("json_files", ())
+            elif mtype == "FINALIZE_EPOCH":
+                attempt_id = msg["attempt_id"]
+                local_path = msg["local_path"]
+                staging_root = msg["staging_root"]
+                run_id = msg["run_id"]
+                global_step = msg["global_step"]
+                role = msg["role"]
+                rank = msg["rank"]
+                world_size = msg["world_size"]
+                storage_domain = msg["storage_domain"]
+                fg_freeze_ms = msg["fg_freeze_ms"]
+                backpressure_ms = msg["backpressure_ms"]
+                prewritten_paths = list(msg.get("prewritten_paths", ()))
+                json_files = msg.get("json_files", ())
 
-            written = prewritten_paths + epoch_written_paths.pop(attempt_id, [])
-            err_info = epoch_errors.pop(attempt_id, None)
+                written = prewritten_paths + epoch_written_paths.pop(attempt_id, [])
+                err_info = epoch_errors.pop(attempt_id, None)
 
-            try:
-                if err_info is not None:
-                    err_type, err_msg, err_tb, failed_stage = err_info
+                try:
+                    if err_info is not None:
+                        err_type, err_msg, err_tb, failed_stage = err_info
+                        rec = WorkerSaveReceipt(
+                            run_id=run_id,
+                            attempt_id=attempt_id,
+                            global_step=global_step,
+                            role=role,
+                            rank=rank,
+                            world_size=world_size,
+                            storage_domain=storage_domain,
+                            stage=SaveStage.FAILED,
+                            files=(),
+                            fg_freeze_ms=fg_freeze_ms,
+                            backpressure_ms=backpressure_ms,
+                            persisted_ts_ns=time.monotonic_ns(),
+                            error_type=err_type,
+                            error_message=err_msg,
+                            remote_traceback=err_tb,
+                            failed_stage=failed_stage,
+                        )
+                    else:
+                        os.makedirs(local_path, exist_ok=True)
+                        for jpath, jpayload in json_files:
+                            os.makedirs(os.path.dirname(jpath), exist_ok=True)
+                            with open(jpath, "w", encoding="utf-8") as f:
+                                json.dump(jpayload, f, ensure_ascii=False, indent=4)
+                                f.flush()
+                                os.fsync(f.fileno())
+                            written.append(jpath)
+
+                        fsync_dir(local_path)
+                        seen: set[str] = set()
+                        artifacts: list[FileArtifactEntry] = []
+                        for p in written:
+                            if p not in seen and os.path.isfile(p):
+                                seen.add(p)
+                                artifacts.append(compute_file_artifact(p, staging_root))
+                        rec = WorkerSaveReceipt(
+                            run_id=run_id,
+                            attempt_id=attempt_id,
+                            global_step=global_step,
+                            role=role,
+                            rank=rank,
+                            world_size=world_size,
+                            storage_domain=storage_domain,
+                            stage=SaveStage.PERSISTED,
+                            files=tuple(artifacts),
+                            fg_freeze_ms=fg_freeze_ms,
+                            backpressure_ms=backpressure_ms,
+                            persisted_ts_ns=time.monotonic_ns(),
+                        )
+                except Exception as exc:  # noqa: BLE001
                     rec = WorkerSaveReceipt(
                         run_id=run_id,
                         attempt_id=attempt_id,
@@ -636,28 +1124,55 @@ def _spawn_writer_loop(
                         fg_freeze_ms=fg_freeze_ms,
                         backpressure_ms=backpressure_ms,
                         persisted_ts_ns=time.monotonic_ns(),
-                        error_type=err_type,
-                        error_message=err_msg,
-                        remote_traceback=err_tb,
-                        failed_stage=failed_stage,
+                        error_type=type(exc).__name__,
+                        error_message=str(exc),
+                        remote_traceback=traceback.format_exc(),
+                        failed_stage="spawn_writer_finalize",
                     )
-                else:
-                    os.makedirs(local_path, exist_ok=True)
-                    for jpath, jpayload in json_files:
-                        os.makedirs(os.path.dirname(jpath), exist_ok=True)
-                        with open(jpath, "w", encoding="utf-8") as f:
-                            json.dump(jpayload, f, ensure_ascii=False, indent=4)
-                            f.flush()
-                            os.fsync(f.fileno())
-                        written.append(jpath)
+                cmd_conn.send({"type": "RESULT", "receipt": rec.to_dict(), "writer_pid": os.getpid()})
 
-                    fsync_dir(local_path)
-                    seen: set[str] = set()
-                    artifacts: list[FileArtifactEntry] = []
-                    for p in written:
-                        if p not in seen and os.path.isfile(p):
-                            seen.add(p)
-                            artifacts.append(compute_file_artifact(p, staging_root))
+            elif mtype == "WRITE_MEMFD":
+                # Backwards-compatible single-dict path used by unit tests
+                assert recv_fd is not None
+                fd = recv_fd
+                total_bytes = msg["total_bytes"]
+                skeleton_bytes = msg["skeleton_bytes"]
+                save_path = msg["save_path"]
+                staging_root = msg["staging_root"]
+                run_id = msg["run_id"]
+                attempt_id = msg["attempt_id"]
+                grant_id = msg["grant_id"]
+                global_step = msg["global_step"]
+                role = msg["role"]
+                rank = msg["rank"]
+                world_size = msg["world_size"]
+                storage_domain = msg["storage_domain"]
+                fg_freeze_ms = msg["fg_freeze_ms"]
+                backpressure_ms = msg["backpressure_ms"]
+
+                try:
+                    if barrier_entered_event is not None:
+                        barrier_entered_event.set()
+                    if barrier_release_event is not None:
+                        barrier_release_event.wait(timeout=60)
+
+                    mm = mmap.mmap(fd, total_bytes, access=mmap.ACCESS_WRITE)
+                    reconstructed = None
+                    skeleton = None
+                    try:
+                        skeleton = pickle.loads(skeleton_bytes)
+                        reconstructed = _reconstruct_tree_from_memfd(skeleton, mm)
+                        os.makedirs(os.path.dirname(save_path), exist_ok=True)
+                        torch.save(reconstructed, save_path)
+                        fsync_file(save_path)
+                        fsync_dir(os.path.dirname(save_path))
+                    finally:
+                        reconstructed = None
+                        skeleton = None
+                        gc.collect()
+                        mm.close()
+
+                    art = compute_file_artifact(save_path, staging_root)
                     rec = WorkerSaveReceipt(
                         run_id=run_id,
                         attempt_id=attempt_id,
@@ -667,114 +1182,52 @@ def _spawn_writer_loop(
                         world_size=world_size,
                         storage_domain=storage_domain,
                         stage=SaveStage.PERSISTED,
-                        files=tuple(artifacts),
+                        files=(art,),
                         fg_freeze_ms=fg_freeze_ms,
                         backpressure_ms=backpressure_ms,
                         persisted_ts_ns=time.monotonic_ns(),
                     )
-            except Exception as exc:  # noqa: BLE001
-                rec = WorkerSaveReceipt(
-                    run_id=run_id,
-                    attempt_id=attempt_id,
-                    global_step=global_step,
-                    role=role,
-                    rank=rank,
-                    world_size=world_size,
-                    storage_domain=storage_domain,
-                    stage=SaveStage.FAILED,
-                    files=(),
-                    fg_freeze_ms=fg_freeze_ms,
-                    backpressure_ms=backpressure_ms,
-                    persisted_ts_ns=time.monotonic_ns(),
-                    error_type=type(exc).__name__,
-                    error_message=str(exc),
-                    remote_traceback=traceback.format_exc(),
-                    failed_stage="spawn_writer_finalize",
-                )
-            cmd_conn.send({"type": "RESULT", "receipt": rec.to_dict(), "writer_pid": os.getpid()})
-
-        elif mtype == "WRITE_MEMFD":
-            # Backwards-compatible single-dict path used by unit tests
-            fd = reduction.recv_handle(cmd_conn)
-            total_bytes = msg["total_bytes"]
-            skeleton_bytes = msg["skeleton_bytes"]
-            save_path = msg["save_path"]
-            staging_root = msg["staging_root"]
-            run_id = msg["run_id"]
-            attempt_id = msg["attempt_id"]
-            grant_id = msg["grant_id"]
-            global_step = msg["global_step"]
-            role = msg["role"]
-            rank = msg["rank"]
-            world_size = msg["world_size"]
-            storage_domain = msg["storage_domain"]
-            fg_freeze_ms = msg["fg_freeze_ms"]
-            backpressure_ms = msg["backpressure_ms"]
-
-            try:
-                if barrier_entered_event is not None:
-                    barrier_entered_event.set()
-                if barrier_release_event is not None:
-                    barrier_release_event.wait(timeout=60)
-
-                mm = mmap.mmap(fd, total_bytes, access=mmap.ACCESS_WRITE)
-                reconstructed = None
-                skeleton = None
-                try:
-                    skeleton = pickle.loads(skeleton_bytes)
-                    reconstructed = _reconstruct_tree_from_memfd(skeleton, mm)
-                    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-                    torch.save(reconstructed, save_path)
-                    fsync_file(save_path)
-                    fsync_dir(os.path.dirname(save_path))
+                except Exception as exc:  # noqa: BLE001
+                    rec = WorkerSaveReceipt(
+                        run_id=run_id,
+                        attempt_id=attempt_id,
+                        global_step=global_step,
+                        role=role,
+                        rank=rank,
+                        world_size=world_size,
+                        storage_domain=storage_domain,
+                        stage=SaveStage.FAILED,
+                        persisted_ts_ns=time.monotonic_ns(),
+                        error_type=type(exc).__name__,
+                        error_message=str(exc),
+                        remote_traceback=traceback.format_exc(),
+                        failed_stage="spawn_writer_persist",
+                    )
                 finally:
-                    reconstructed = None
-                    skeleton = None
+                    os.close(fd)
                     gc.collect()
-                    mm.close()
-
-                art = compute_file_artifact(save_path, staging_root)
-                rec = WorkerSaveReceipt(
-                    run_id=run_id,
-                    attempt_id=attempt_id,
-                    global_step=global_step,
-                    role=role,
-                    rank=rank,
-                    world_size=world_size,
-                    storage_domain=storage_domain,
-                    stage=SaveStage.PERSISTED,
-                    files=(art,),
-                    fg_freeze_ms=fg_freeze_ms,
-                    backpressure_ms=backpressure_ms,
-                    persisted_ts_ns=time.monotonic_ns(),
+                cmd_conn.send(
+                    {
+                        "type": "RESULT",
+                        "receipt": rec.to_dict(),
+                        "grant_id": grant_id,
+                        "writer_pid": os.getpid(),
+                    }
                 )
-            except Exception as exc:  # noqa: BLE001
-                rec = WorkerSaveReceipt(
-                    run_id=run_id,
-                    attempt_id=attempt_id,
-                    global_step=global_step,
-                    role=role,
-                    rank=rank,
-                    world_size=world_size,
-                    storage_domain=storage_domain,
-                    stage=SaveStage.FAILED,
-                    persisted_ts_ns=time.monotonic_ns(),
-                    error_type=type(exc).__name__,
-                    error_message=str(exc),
-                    remote_traceback=traceback.format_exc(),
-                    failed_stage="spawn_writer_persist",
-                )
-            finally:
-                os.close(fd)
-                gc.collect()
-            cmd_conn.send(
-                {
-                    "type": "RESULT",
-                    "receipt": rec.to_dict(),
-                    "grant_id": grant_id,
-                    "writer_pid": os.getpid(),
-                }
-            )
+    finally:
+        active_streams.clear()
+        gc.collect()
+        for sfd, smm, _ in list(ring_slots.values()):
+            try:
+                if not smm.closed:
+                    smm.close()
+            except BufferError:
+                pass
+            try:
+                os.close(sfd)
+            except OSError:
+                pass
+        ring_slots.clear()
 
 
 class IsolatedSpawnWriter:
@@ -788,8 +1241,12 @@ class IsolatedSpawnWriter:
         cpu_affinity: Optional[list[int]] = None,
         barrier_entered_event=None,
         barrier_release_event=None,
+        ring_slot_bytes: int = 640 * 1024 * 1024,
+        enable_cuda_host_pin: bool = True,
     ):
         self.admission = admission
+        self._ring_slot_bytes = max(64, min(int(ring_slot_bytes), admission.max_pool_bytes))
+        self._enable_cuda_host_pin = bool(enable_cuda_host_pin)
         self._ctx = mp.get_context("spawn")
         self._parent_conn, child_conn = self._ctx.Pipe(duplex=True)
         self._proc = self._ctx.Process(
@@ -810,8 +1267,148 @@ class IsolatedSpawnWriter:
         self._in_flight_epochs: set[str] = set()
         self._receipts: dict[str, WorkerSaveReceipt] = {}
         self._done_cond = threading.Condition(self._lock)
+
+        # Reusable pre-faulted, optionally CUDA-pinned memfd ring pool (Stage 2B)
+        self._ring_slots: dict[int, _RingSlot] = {}
+        self._next_slot_id = 1
+        self._next_artifact_seq = 1
+        self.ring_slots_created = 0
+        self.ring_slots_cuda_pinned = 0
+        self.ring_chunks_streamed = 0
+        self.ring_peak_slot_bytes = 0
+
         self._reader_thread = threading.Thread(target=self._result_reader, daemon=True)
         self._reader_thread.start()
+
+    def _destroy_slot_local(self, slot: _RingSlot) -> None:
+        if slot.cuda_pinned and slot.pin_ptr:
+            _CUDA_HOST_PIN.unpin(slot.pin_ptr)
+            slot.cuda_pinned = False
+            slot.pin_ptr = 0
+        slot.mm_u8 = None
+        gc.collect()
+        if not slot.mm.closed:
+            slot.mm.close()
+        try:
+            os.close(slot.fd)
+        except OSError:
+            pass
+
+    def _allocate_and_prefault_slot(self, slot_id: int, alloc_bytes: int) -> _RingSlot:
+        fd = _create_anon_shm_fd(f"verl_ring_{os.getpid()}_{slot_id}")
+        os.ftruncate(fd, alloc_bytes)
+        mm = mmap.mmap(fd, alloc_bytes, access=mmap.ACCESS_WRITE)
+        if hasattr(mmap, "MADV_HUGEPAGE"):
+            try:
+                mm.madvise(mmap.MADV_HUGEPAGE)
+            except OSError:
+                pass
+        mm_u8 = torch.frombuffer(mm, dtype=torch.uint8)
+        # Touch one byte per 4 KiB page once so steady-state reuses incur zero minor page faults
+        mm_u8[::4096].zero_()
+        pin_ptr = mm_u8.data_ptr()
+        cuda_pinned = False
+        if self._enable_cuda_host_pin:
+            cuda_pinned = _CUDA_HOST_PIN.pin(pin_ptr, alloc_bytes)
+        return _RingSlot(
+            slot_id=slot_id,
+            fd=fd,
+            mm=mm,
+            mm_u8=mm_u8,
+            capacity=alloc_bytes,
+            cuda_pinned=cuda_pinned,
+            pin_ptr=pin_ptr if cuda_pinned else 0,
+            in_use=True,
+        )
+
+    def _acquire_ring_slot(self, needed_bytes: int, timeout_s: Optional[float]) -> tuple[_RingSlot, AdmissionGrant]:
+        """Acquire a pre-faulted reusable memfd ring slot strictly bounded by admission controller."""
+        aligned_need = max(64, (needed_bytes + 63) & ~63)
+        alloc_size = self._ring_slot_bytes if aligned_need <= self._ring_slot_bytes else aligned_need
+        if alloc_size > self.admission.max_pool_bytes:
+            raise MemoryError(
+                f"Single tensor chunk ({alloc_size} B) exceeds max_pool_bytes ({self.admission.max_pool_bytes} B)"
+            )
+
+        # Acquire byte budget OUTSIDE self._lock so _result_reader can release completed slots freely.
+        grant = self.admission.acquire(alloc_size, timeout_s=timeout_s)
+        evicted: list[_RingSlot] = []
+        new_slot_id: Optional[int] = None
+        try:
+            with self._lock:
+                # 1) Reuse an existing idle slot large enough for this chunk (prefer tightest fit)
+                candidates = [s for s in self._ring_slots.values() if (not s.in_use) and s.capacity >= aligned_need]
+                if candidates:
+                    slot = min(candidates, key=lambda s: s.capacity)
+                    slot.in_use = True
+                    self._active_grants[grant.grant_id] = grant
+                    return slot, grant
+
+                # 2) Evict undersized idle slots if creating a new slot would exceed max_pool_bytes
+                total_alloc = sum(s.capacity for s in self._ring_slots.values())
+                if total_alloc + alloc_size > self.admission.max_pool_bytes:
+                    for s in list(self._ring_slots.values()):
+                        if not s.in_use:
+                            self._ring_slots.pop(s.slot_id)
+                            self._parent_conn.send({"type": "UNREGISTER_SLOT", "slot_id": s.slot_id})
+                            evicted.append(s)
+                            total_alloc -= s.capacity
+                            if total_alloc + alloc_size <= self.admission.max_pool_bytes:
+                                break
+
+                new_slot_id = self._next_slot_id
+                self._next_slot_id += 1
+
+            for s in evicted:
+                self._destroy_slot_local(s)
+
+            # Allocate, prefault, and optional cudaHostRegister OUTSIDE self._lock
+            slot = self._allocate_and_prefault_slot(new_slot_id, alloc_size)
+            with self._lock:
+                self._ring_slots[slot.slot_id] = slot
+                self._active_grants[grant.grant_id] = grant
+                self.ring_slots_created += 1
+                if slot.cuda_pinned:
+                    self.ring_slots_cuda_pinned += 1
+                cur_total = sum(s.capacity for s in self._ring_slots.values())
+                if cur_total > self.ring_peak_slot_bytes:
+                    self.ring_peak_slot_bytes = cur_total
+                self._parent_conn.send(
+                    {"type": "REGISTER_SLOT", "slot_id": slot.slot_id, "capacity": slot.capacity}
+                )
+                reduction.send_handle(self._parent_conn, slot.fd, self.writer_pid)
+            return slot, grant
+        except Exception:
+            self.admission.release(grant)
+            raise
+
+    def prewarm_ring_slots(self, num_slots: int) -> int:
+        """Optionally pre-allocate, prefault, and CUDA-pin ``num_slots`` ring buffers ahead of save."""
+        max_possible = max(1, self.admission.max_pool_bytes // self._ring_slot_bytes)
+        target = min(max(0, num_slots), max_possible)
+        created = 0
+        while True:
+            with self._lock:
+                if len(self._ring_slots) >= target:
+                    break
+                sid = self._next_slot_id
+                self._next_slot_id += 1
+            slot = self._allocate_and_prefault_slot(sid, self._ring_slot_bytes)
+            slot.in_use = False
+            with self._lock:
+                self._ring_slots[slot.slot_id] = slot
+                self.ring_slots_created += 1
+                if slot.cuda_pinned:
+                    self.ring_slots_cuda_pinned += 1
+                cur_total = sum(s.capacity for s in self._ring_slots.values())
+                if cur_total > self.ring_peak_slot_bytes:
+                    self.ring_peak_slot_bytes = cur_total
+                self._parent_conn.send(
+                    {"type": "REGISTER_SLOT", "slot_id": slot.slot_id, "capacity": slot.capacity}
+                )
+                reduction.send_handle(self._parent_conn, slot.fd, self.writer_pid)
+            created += 1
+        return created
 
     def in_flight_count(self) -> int:
         with self._lock:
@@ -835,7 +1432,19 @@ class IsolatedSpawnWriter:
             except (EOFError, OSError):
                 break
             mtype = msg.get("type")
-            if mtype == "ARTIFACT_DONE":
+            if mtype == "SLOT_FREE":
+                slot_id = int(msg["slot_id"])
+                gid = msg.get("grant_id")
+                grant = None
+                with self._done_cond:
+                    slot = self._ring_slots.get(slot_id)
+                    if slot is not None:
+                        slot.in_use = False
+                    grant = self._active_grants.pop(gid, None)
+                    self._done_cond.notify_all()
+                if grant is not None:
+                    self.admission.release(grant)
+            elif mtype == "ARTIFACT_DONE":
                 gid = msg.get("grant_id")
                 grant = None
                 with self._lock:
@@ -858,6 +1467,222 @@ class IsolatedSpawnWriter:
                     cb()
                 if grant is not None:
                     self.admission.release(grant)
+
+    def submit_epoch_artifacts_streaming(
+        self,
+        *,
+        artifacts: list[tuple[str, str, Any]],
+        local_path: str,
+        staging_root: str,
+        run_id: str,
+        attempt_id: str,
+        global_step: int,
+        role: str = "actor",
+        rank: int = 0,
+        world_size: int = 1,
+        storage_domain: str = "local",
+        copy_stream: Optional[torch.cuda.Stream] = None,
+        borrow_registry: Optional[OffloadBorrowRegistry] = None,
+        prewritten_paths: list[str] | tuple[str, ...] = (),
+        json_files: list[tuple[str, Any]] | tuple[tuple[str, Any], ...] = (),
+        admission_timeout_s: Optional[float] = 180.0,
+        epoch_wait_ms: float = 0.0,
+        freeze_start_ns: Optional[int] = None,
+    ) -> WorkerSaveReceipt:
+        """Stream artifacts chunk-by-chunk via pre-faulted pinned memfd ring into standard .pt files."""
+        t0 = freeze_start_ns if freeze_start_ns is not None else time.monotonic_ns()
+        total_bp_ms = epoch_wait_ms
+
+        with self._lock:
+            self._in_flight_epochs.add(attempt_id)
+
+        try:
+            for stage_label, save_path, tree_obj in artifacts:
+                if _has_sharded_tensor(tree_obj):
+                    # Legacy FSDP1 ShardedTensor fallback via whole-artifact memfd path
+                    est_bytes = max(64, estimate_tree_tensor_bytes(tree_obj))
+                    grant = self.admission.acquire(est_bytes, timeout_s=admission_timeout_s)
+                    total_bp_ms += grant.wait_ms
+                    fd: Optional[int] = None
+                    try:
+                        fd, packed_bytes, skeleton_bytes, _leases = _pack_tree_to_memfd(
+                            tree_obj,
+                            copy_stream=copy_stream,
+                            borrow_registry=borrow_registry,
+                            borrow_prefix=f"{role}.{stage_label}",
+                        )
+                        with self._lock:
+                            self._active_grants[grant.grant_id] = grant
+                            self._parent_conn.send(
+                                {
+                                    "type": "WRITE_ARTIFACT",
+                                    "attempt_id": attempt_id,
+                                    "grant_id": grant.grant_id,
+                                    "total_bytes": packed_bytes,
+                                    "save_path": save_path,
+                                    "stage_label": stage_label,
+                                    "skeleton_bytes": skeleton_bytes,
+                                }
+                            )
+                            reduction.send_handle(self._parent_conn, fd, self.writer_pid)
+                    except Exception:
+                        with self._lock:
+                            self._active_grants.pop(grant.grant_id, None)
+                        self.admission.release(grant)
+                        raise
+                    finally:
+                        if fd is not None:
+                            os.close(fd)
+                    continue
+
+                skeleton_bytes, tensor_entries, next_key_idx = _build_stream_plan(
+                    tree_obj, borrow_prefix=f"{role}.{stage_label}"
+                )
+                with self._lock:
+                    artifact_id = f"{attempt_id}:{self._next_artifact_seq}"
+                    self._next_artifact_seq += 1
+                    self._parent_conn.send(
+                        {
+                            "type": "START_STREAM_ARTIFACT",
+                            "attempt_id": attempt_id,
+                            "artifact_id": artifact_id,
+                            "save_path": save_path,
+                            "stage_label": stage_label,
+                        }
+                    )
+
+                empty_keys: list[str] = []
+                non_empty: list[tuple[str, str, torch.Tensor, int]] = []
+                for key, path, tensor, nbytes in tensor_entries:
+                    if nbytes == 0:
+                        empty_keys.append(key)
+                    else:
+                        non_empty.append((key, path, tensor, nbytes))
+
+                # Greedily partition tensors into chunks fitting in one ring slot (64B aligned)
+                chunks: list[tuple[int, list[tuple[str, str, torch.Tensor, int, int]]]] = []
+                cur_items: list[tuple[str, str, torch.Tensor, int, int]] = []
+                cur_off = 0
+                for key, path, tensor, nbytes in non_empty:
+                    aligned = (cur_off + 63) & ~63
+                    if cur_items and aligned + nbytes > self._ring_slot_bytes:
+                        chunks.append((cur_off, cur_items))
+                        cur_items = []
+                        cur_off = 0
+                        aligned = 0
+                    cur_items.append((key, path, tensor, aligned, nbytes))
+                    cur_off = aligned + nbytes
+                if cur_items:
+                    chunks.append((cur_off, cur_items))
+
+                for chunk_bytes, chunk_items in chunks:
+                    slot, grant = self._acquire_ring_slot(chunk_bytes, timeout_s=admission_timeout_s)
+                    total_bp_ms += grant.wait_ms
+                    leases: list[ReadOnlyBorrowLease] = []
+                    slot_sent = False
+                    try:
+                        assert slot.mm_u8 is not None
+                        used_cuda_stream = False
+                        chunk_entries_meta: list[tuple[str, int, int]] = []
+                        for key, path, src_t, off, nb in chunk_items:
+                            t = src_t
+                            if not t.is_cuda and borrow_registry is not None:
+                                lease = borrow_registry.begin_borrow(path, t)
+                                leases.append(lease)
+                                t = lease.tensor
+                            if t.is_cuda and copy_stream is not None:
+                                dst_view = slot.mm_u8[off : off + nb].view(t.dtype).reshape(t.shape)
+                                with torch.cuda.stream(copy_stream):
+                                    dst_view.copy_(t, non_blocking=slot.cuda_pinned)
+                                used_cuda_stream = True
+                            else:
+                                # Fast contiguous uint8 memcpy directly into pre-faulted memfd slot
+                                src_u8 = t.reshape(-1).view(torch.uint8)
+                                slot.mm_u8[off : off + nb].copy_(src_u8, non_blocking=False)
+                            chunk_entries_meta.append((key, off, nb))
+                        if used_cuda_stream and copy_stream is not None:
+                            copy_event = torch.cuda.Event()
+                            copy_event.record(copy_stream)
+                            copy_event.synchronize()
+                        if borrow_registry is not None:
+                            for lease in leases:
+                                borrow_registry.release_lease(lease)
+                            leases.clear()
+                        with self._lock:
+                            self.ring_chunks_streamed += 1
+                            self._parent_conn.send(
+                                {
+                                    "type": "WRITE_STREAM_CHUNK",
+                                    "attempt_id": attempt_id,
+                                    "artifact_id": artifact_id,
+                                    "slot_id": slot.slot_id,
+                                    "grant_id": grant.grant_id,
+                                    "entries": chunk_entries_meta,
+                                }
+                            )
+                            slot_sent = True
+                    finally:
+                        if borrow_registry is not None and leases:
+                            for lease in leases:
+                                borrow_registry.release_lease(lease)
+                        if not slot_sent:
+                            with self._done_cond:
+                                slot.in_use = False
+                                self._active_grants.pop(grant.grant_id, None)
+                                self._done_cond.notify_all()
+                            self.admission.release(grant)
+
+                with self._lock:
+                    self._parent_conn.send(
+                        {
+                            "type": "FINISH_STREAM_ARTIFACT",
+                            "attempt_id": attempt_id,
+                            "artifact_id": artifact_id,
+                            "skeleton_bytes": skeleton_bytes,
+                            "next_key_idx": next_key_idx,
+                            "empty_keys": empty_keys,
+                        }
+                    )
+
+            fg_freeze_ms = (time.monotonic_ns() - t0) / 1e6
+            frozen = WorkerSaveReceipt(
+                run_id=run_id,
+                attempt_id=attempt_id,
+                global_step=global_step,
+                role=role,
+                rank=rank,
+                world_size=world_size,
+                storage_domain=storage_domain,
+                stage=SaveStage.SOURCE_FROZEN,
+                fg_freeze_ms=fg_freeze_ms,
+                backpressure_ms=total_bp_ms,
+            )
+            with self._lock:
+                self._receipts[attempt_id] = frozen
+                self._parent_conn.send(
+                    {
+                        "type": "FINALIZE_EPOCH",
+                        "attempt_id": attempt_id,
+                        "local_path": local_path,
+                        "staging_root": staging_root,
+                        "run_id": run_id,
+                        "global_step": global_step,
+                        "role": role,
+                        "rank": rank,
+                        "world_size": world_size,
+                        "storage_domain": storage_domain,
+                        "fg_freeze_ms": fg_freeze_ms,
+                        "backpressure_ms": total_bp_ms,
+                        "prewritten_paths": list(prewritten_paths),
+                        "json_files": list(json_files),
+                    }
+                )
+            return frozen
+        except Exception:
+            with self._done_cond:
+                self._in_flight_epochs.discard(attempt_id)
+                self._done_cond.notify_all()
+            raise
 
     def submit_epoch_artifacts(
         self,
@@ -1070,3 +1895,8 @@ class IsolatedSpawnWriter:
             self._parent_conn.close()
         except OSError:
             pass
+        with self._lock:
+            slots = list(self._ring_slots.values())
+            self._ring_slots.clear()
+        for slot in slots:
+            self._destroy_slot_local(slot)

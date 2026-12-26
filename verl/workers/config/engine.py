@@ -79,6 +79,8 @@ class CheckpointConfig(BaseConfig):
     staging_budget_mb: Optional[int] = None
     writer_nice: int = 19
     use_offload_borrow: bool = False
+    streaming_chunk_mb: int = 640
+    enable_cuda_host_pin: bool = True
     strict: bool = True
     save_lora_only: bool = False
 

@@ -900,20 +900,37 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             budget_mb = staging_budget_mb
             if budget_mb is None and self.checkpoint_config is not None:
                 budget_mb = self.checkpoint_config.get("staging_budget_mb", None)
+            chunk_mb = (
+                int(self.checkpoint_config.get("streaming_chunk_mb", 640))
+                if self.checkpoint_config is not None
+                else 640
+            )
+            enable_pin = (
+                bool(self.checkpoint_config.get("enable_cuda_host_pin", True))
+                if self.checkpoint_config is not None
+                else True
+            )
             if budget_mb is None:
-                # Default 64 GiB max pool with 256 MiB cold-start pool for bounded staging
+                # Default 64 GiB max pool with cold-start pool >= 1 streaming ring slot
                 max_bytes = 64 * 1024 * 1024 * 1024
-                init_bytes = 256 * 1024 * 1024
             else:
                 max_bytes = max(64, int(budget_mb)) * 1024 * 1024
-                init_bytes = min(max_bytes, 256 * 1024 * 1024)
+
+            ring_slot_bytes = min(max_bytes, max(64, chunk_mb) * 1024 * 1024)
+            min_init = 2 * ring_slot_bytes if budget_mb is not None else ring_slot_bytes
+            init_bytes = min(max_bytes, max(min_init, 256 * 1024 * 1024))
 
             admission = NodeMemoryAdmissionController(
                 initial_pool_bytes=init_bytes,
                 max_pool_bytes=max_bytes,
                 headroom_bytes=256 * 1024 * 1024,
             )
-            self._spawn_writer = IsolatedSpawnWriter(admission=admission, nice_value=writer_nice)
+            self._spawn_writer = IsolatedSpawnWriter(
+                admission=admission,
+                nice_value=writer_nice,
+                ring_slot_bytes=ring_slot_bytes,
+                enable_cuda_host_pin=enable_pin,
+            )
             if self._borrow_registry is None:
                 self._borrow_registry = OffloadBorrowRegistry(allow_cow_fallback=True)
         return self._spawn_writer
@@ -1023,7 +1040,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
                 json_files.append((os.path.join(local_path, "lora_train_meta.json"), lora_meta))
 
         borrow_reg = self._borrow_registry if use_offload_borrow else None
-        frozen_receipt = writer.submit_epoch_artifacts(
+        frozen_receipt = writer.submit_epoch_artifacts_streaming(
             artifacts=artifacts,
             local_path=local_path,
             staging_root=staging_root,
