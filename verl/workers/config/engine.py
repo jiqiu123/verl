@@ -81,6 +81,10 @@ class CheckpointConfig(BaseConfig):
     use_offload_borrow: bool = False
     streaming_chunk_mb: int = 640
     enable_cuda_host_pin: bool = True
+    remote_commit_enabled: bool = False
+    remote_checkpoint_uri: Optional[str] = None
+    remote_error_policy: str = "log_and_keep_local"
+    max_remote_ckpt_to_keep: Optional[int] = None
     strict: bool = True
     save_lora_only: bool = False
 

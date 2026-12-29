@@ -25,12 +25,13 @@ import math
 import os
 import shutil
 import socket
+import threading
 import time
 import uuid
 import zlib
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from verl.utils.misc.checkpoint_discovery import (  # noqa: F401
     COMMIT_FILENAME,
@@ -536,6 +537,8 @@ class CheckpointCoordinator:
         self.attempts: dict[str, AttemptState] = {}
         self._in_flight_attempt_ids: list[str] = []
         self._unacked_errors: list[AsyncCheckpointError] = []
+        self._gc_lock = threading.RLock()
+        self._on_local_commit: Optional[Callable[[int, str], None]] = None
 
         self._failed_cleanup: set[str] = set()
         self._pending_root_fsync: dict[str, AttemptState] = {}
@@ -547,6 +550,10 @@ class CheckpointCoordinator:
         except BaseException:
             self._lock.release()
             raise
+
+    def set_on_local_commit(self, callback: Optional[Callable[[int, str], None]]) -> None:
+        """Register a hook invoked immediately after local COMMITTED and before local GC runs."""
+        self._on_local_commit = callback
 
     def close(self) -> None:
         try:
@@ -935,26 +942,28 @@ class CheckpointCoordinator:
 
         # A visible target can disambiguate a rename error, but cannot prove
         # durability. Never advance the tracker or run retention on fsync failure.
-        try:
-            fsync_dir(self.root_path)
-        except OSError as exc:
-            self._pending_root_fsync[plan.attempt_id] = state
-            err = AsyncCheckpointError(
-                f"Failed to fsync checkpoint root after publishing {target_dir}: {exc}",
-                attempt_id=plan.attempt_id,
-                global_step=plan.global_step,
-                failed_stage="fsync_root",
-                error_type=type(exc).__name__,
-                committed_frontier_step=self.committed_frontier_step,
-            )
-            self._fail_attempt(state, err)
-            return SaveStage.FAILED
+        # Serialize publication and upload pinning with background retention.
+        with self._gc_lock:
+            try:
+                fsync_dir(self.root_path)
+            except OSError as exc:
+                self._pending_root_fsync[plan.attempt_id] = state
+                err = AsyncCheckpointError(
+                    f"Failed to fsync checkpoint root after publishing {target_dir}: {exc}",
+                    attempt_id=plan.attempt_id,
+                    global_step=plan.global_step,
+                    failed_stage="fsync_root",
+                    error_type=type(exc).__name__,
+                    committed_frontier_step=self.committed_frontier_step,
+                )
+                self._fail_attempt(state, err)
+                return SaveStage.FAILED
 
-        # This fsync covers all earlier renames in the same checkpoint root.
-        self._confirm_pending_publications()
-        self._mark_committed(state)
-        self.run_gc()
-        return SaveStage.COMMITTED
+            # This fsync covers all earlier renames in the same checkpoint root.
+            self._confirm_pending_publications()
+            self._mark_committed(state)
+            self.run_gc()
+            return SaveStage.COMMITTED
 
     def _confirm_pending_publications(self) -> None:
         """Reconcile earlier renames only after a successful root directory fsync."""
@@ -982,79 +991,87 @@ class CheckpointCoordinator:
         # Best-effort tracker index update (failure marks dirty, never revokes COMMITTED)
         self._update_tracker_best_effort(self.committed_frontier_step)
 
+        # Both initial and recovered publications must be pinned before GC.
+        if self._on_local_commit is not None:
+            target_dir = os.path.join(self.root_path, f"global_step_{plan.global_step}")
+            self._on_local_commit(plan.global_step, target_dir)
+
     def pin_for_remote_upload(self, step: int) -> None:
-        self.remote_pinned_steps.add(step)
+        with self._gc_lock:
+            self.remote_pinned_steps.add(step)
 
     def complete_remote_upload(self, step: int, *, success: bool, error_message: Optional[str] = None) -> None:
-        self.remote_pinned_steps.discard(step)
-        if success:
-            if step > self.remote_frontier_step:
-                self.remote_frontier_step = step
-        else:
-            self.remote_failed_steps[step] = error_message or "unknown remote upload error"
-        self.run_gc()
+        with self._gc_lock:
+            self.remote_pinned_steps.discard(step)
+            if success:
+                if step > self.remote_frontier_step:
+                    self.remote_frontier_step = step
+            else:
+                self.remote_failed_steps[step] = error_message or "unknown remote upload error"
+            self.run_gc()
 
     def run_gc(self) -> list[int]:
         """Atomically retire excess old epochs into .trash/ before rmtree."""
-        self._cleanup_failed_attempts()
-        if self._pending_root_fsync:
-            try:
-                fsync_dir(self.root_path)
-            except OSError as exc:
-                logger.warning("Deferring checkpoint retention until root fsync succeeds: %s", exc)
+        with self._gc_lock:
+            self._cleanup_failed_attempts()
+            if self._pending_root_fsync:
+                try:
+                    fsync_dir(self.root_path)
+                except OSError as exc:
+                    logger.warning("Deferring checkpoint retention until root fsync succeeds: %s", exc)
+                    return []
+                self._confirm_pending_publications()
+            if self.committed_index_dirty and self.committed_frontier_step >= 0:
+                self._update_tracker_best_effort(self.committed_frontier_step)
+
+            if not (self.max_ckpt_to_keep and isinstance(self.max_ckpt_to_keep, int) and self.max_ckpt_to_keep > 0):
                 return []
-            self._confirm_pending_publications()
-        if self.committed_index_dirty and self.committed_frontier_step >= 0:
-            self._update_tracker_best_effort(self.committed_frontier_step)
 
-        if not (self.max_ckpt_to_keep and isinstance(self.max_ckpt_to_keep, int) and self.max_ckpt_to_keep > 0):
-            return []
+            all_recoverable = sorted(set(self.committed_steps.keys()) | self.legacy_steps)
+            if len(all_recoverable) <= self.max_ckpt_to_keep:
+                return []
 
-        all_recoverable = sorted(set(self.committed_steps.keys()) | self.legacy_steps)
-        if len(all_recoverable) <= self.max_ckpt_to_keep:
-            return []
+            in_flight_steps = {
+                self.attempts[aid].plan.global_step for aid in self._in_flight_attempt_ids if aid in self.attempts
+            }
+            protected = in_flight_steps | self.remote_pinned_steps
+            if self.committed_frontier_step >= 0:
+                protected.add(self.committed_frontier_step)
 
-        in_flight_steps = {
-            self.attempts[aid].plan.global_step for aid in self._in_flight_attempt_ids if aid in self.attempts
-        }
-        protected = in_flight_steps | self.remote_pinned_steps
-        if self.committed_frontier_step >= 0:
-            protected.add(self.committed_frontier_step)
+            to_keep_count = self.max_ckpt_to_keep
+            candidates = all_recoverable[:-to_keep_count]
+            retired: list[int] = []
 
-        to_keep_count = self.max_ckpt_to_keep
-        candidates = all_recoverable[:-to_keep_count]
-        retired: list[int] = []
+            for step in candidates:
+                if step in protected:
+                    continue
+                step_dir = os.path.join(self.root_path, f"global_step_{step}")
+                if not os.path.isdir(step_dir):
+                    self.committed_steps.pop(step, None)
+                    self.legacy_steps.discard(step)
+                    continue
+                trash_target = os.path.join(self.trash_root, f"step_{step}_{uuid.uuid4().hex[:8]}")
+                try:
+                    os.rename(step_dir, trash_target)
+                    fsync_dir(self.root_path)
+                    self.committed_steps.pop(step, None)
+                    self.legacy_steps.discard(step)
+                    retired.append(step)
+                except OSError as exc:
+                    logger.warning("Failed retiring %s to %s: %s", step_dir, trash_target, exc)
+                    continue
 
-        for step in candidates:
-            if step in protected:
-                continue
-            step_dir = os.path.join(self.root_path, f"global_step_{step}")
-            if not os.path.isdir(step_dir):
-                self.committed_steps.pop(step, None)
-                self.legacy_steps.discard(step)
-                continue
-            trash_target = os.path.join(self.trash_root, f"step_{step}_{uuid.uuid4().hex[:8]}")
-            try:
-                os.rename(step_dir, trash_target)
-                fsync_dir(self.root_path)
-                self.committed_steps.pop(step, None)
-                self.legacy_steps.discard(step)
-                retired.append(step)
-            except OSError as exc:
-                logger.warning("Failed retiring %s to %s: %s", step_dir, trash_target, exc)
-                continue
+                try:
+                    shutil.rmtree(trash_target)
+                except OSError as exc:
+                    logger.warning("Deferred cleanup of trashed dir %s: %s", trash_target, exc)
 
-            try:
-                shutil.rmtree(trash_target)
-            except OSError as exc:
-                logger.warning("Deferred cleanup of trashed dir %s: %s", trash_target, exc)
+            # Retry any previously deferred .trash entries
+            if os.path.isdir(self.trash_root):
+                for entry in os.listdir(self.trash_root):
+                    shutil.rmtree(os.path.join(self.trash_root, entry), ignore_errors=True)
 
-        # Retry any previously deferred .trash entries
-        if os.path.isdir(self.trash_root):
-            for entry in os.listdir(self.trash_root):
-                shutil.rmtree(os.path.join(self.trash_root, entry), ignore_errors=True)
-
-        return retired
+            return retired
 
     def check_errors(self) -> list[AsyncCheckpointError]:
         """Check and surface unacknowledged errors according to async_error_policy."""
@@ -1109,6 +1126,8 @@ class TrainerCheckpointCoordinator:
     def __init__(self, trainer: Any):
         self.trainer = trainer
         self._coordinator: Optional[CheckpointCoordinator] = None
+        self._remote_uploader: Any = None
+        self._remote_adapter: Any = None
 
     @staticmethod
     def _actor_ckpt_cfg(trainer: Any):
@@ -1211,10 +1230,13 @@ class TrainerCheckpointCoordinator:
             return self._coordinator
 
         t = self.trainer
-        if t.config.trainer.get("default_hdfs_dir", None) is not None:
+        actor_ckpt = self._actor_ckpt_cfg(t)
+        remote_enabled = bool(actor_ckpt.get("remote_commit_enabled", False))
+        remote_uri = actor_ckpt.get("remote_checkpoint_uri", None) or t.config.trainer.get("default_hdfs_dir", None)
+        if t.config.trainer.get("default_hdfs_dir", None) is not None and not remote_enabled:
             raise NotImplementedError(
                 "Coordinated checkpointing requires a verified remote commit/restore adapter, "
-                "but remote checkpoint restoration is not implemented yet in this revision."
+                "but remote_commit_enabled is False (set checkpoint.remote_commit_enabled=True to enable)."
             )
 
         remove_previous = t.config.trainer.get("remove_previous_ckpt_in_save", False)
@@ -1223,7 +1245,7 @@ class TrainerCheckpointCoordinator:
         keep = validate_symmetric_retention(bool(getattr(t, "use_critic", False)), max_actor, max_critic)
 
         error_policy, self._max_in_flight, self._drain_timeout = self._resolve_epoch_settings()
-        workers = [(t.actor_rollout_wg, self._actor_ckpt_cfg(t))]
+        workers = [(t.actor_rollout_wg, actor_ckpt)]
         if getattr(t, "use_critic", False):
             workers.append((t.critic_wg, self._critic_ckpt_cfg(t)))
         for wg, cfg in workers:
@@ -1249,12 +1271,50 @@ class TrainerCheckpointCoordinator:
                     return responses
 
                 verify_bidirectional_storage_visibility(coord.root_path, _probe_workers)
+
+            if remote_enabled and remote_uri:
+                from verl.workers.engine.remote_commit import (
+                    AsyncRemoteUploader,
+                    RemoteAtomicCommitAdapter,
+                    create_remote_backend,
+                )
+
+                backend = create_remote_backend(str(remote_uri))
+                max_remote_keep = actor_ckpt.get("max_remote_ckpt_to_keep", None)
+                adapter = RemoteAtomicCommitAdapter(
+                    backend,
+                    max_remote_ckpt_to_keep=int(max_remote_keep) if max_remote_keep is not None else None,
+                )
+                uploader = AsyncRemoteUploader(
+                    coord,
+                    adapter,
+                    remote_error_policy=str(actor_ckpt.get("remote_error_policy", "log_and_keep_local")),
+                )
+                coord.set_on_local_commit(uploader.on_local_commit)
+                self._remote_adapter = adapter
+                self._remote_uploader = uploader
         except Exception:
             coord.close()
             raise
 
         self._coordinator = coord
         return coord
+
+    def restore_latest_from_remote(self, *, required_artifact_kind: Optional[str] = None) -> Optional[str]:
+        """Restore the highest SHA-256-verified remote checkpoint into ``default_local_dir``."""
+        t = self.trainer
+        actor_ckpt = self._actor_ckpt_cfg(t)
+        remote_uri = actor_ckpt.get("remote_checkpoint_uri", None) or t.config.trainer.get("default_hdfs_dir", None)
+        if not remote_uri:
+            return None
+        from verl.workers.engine.remote_commit import RemoteAtomicCommitAdapter, create_remote_backend
+
+        adapter = self._remote_adapter or RemoteAtomicCommitAdapter(create_remote_backend(str(remote_uri)))
+        restored_dir, _info = adapter.restore_latest_remote_checkpoint(
+            t.config.trainer.default_local_dir,
+            required_artifact_kind=required_artifact_kind,
+        )
+        return restored_dir
 
     @staticmethod
     def ingest_receipts(coord: CheckpointCoordinator, nested_receipts: Any) -> None:
@@ -1280,6 +1340,8 @@ class TrainerCheckpointCoordinator:
             if getattr(t, "use_critic", False) and hasattr(t.critic_wg, "poll_async_saves"):
                 self.ingest_receipts(coord, t.critic_wg.poll_async_saves(in_flight))
         coord.check_errors()
+        if self._remote_uploader is not None:
+            self._remote_uploader.poll()
 
     def _wait_for_workers(self, coord: CheckpointCoordinator, attempts: list[str], deadline: float) -> None:
         """Share the time budget across roles, including the final nonblocking poll."""
@@ -1322,12 +1384,18 @@ class TrainerCheckpointCoordinator:
                         attempt_id=remaining[0],
                         committed_frontier_step=coord.committed_frontier_step,
                     )
+            if self._remote_uploader is not None:
+                self._remote_uploader.drain(timeout_s=drain_timeout, on_exception=on_exception)
         except Exception as drain_exc:
             if on_exception:
                 logger.error("Async checkpoint drain error suppressed to preserve original exception: %s", drain_exc)
             else:
                 raise
         finally:
+            if self._remote_uploader is not None:
+                self._remote_uploader.close(wait=not on_exception)
+                self._remote_uploader = None
+            self._remote_adapter = None
             coord.close()
             self._coordinator = None
 
@@ -1368,6 +1436,8 @@ class TrainerCheckpointCoordinator:
             oldest = coord.in_flight_attempt_ids()[:1]
             self._wait_for_workers(coord, oldest, deadline)
             coord.check_errors()
+            if self._remote_uploader is not None:
+                self._remote_uploader.poll()
             if oldest[0] in coord.in_flight_attempt_ids():
                 raise AsyncCheckpointError(
                     f"Backpressure wait timed out after {drain_timeout}s for attempt {oldest[0]}",
@@ -1545,6 +1615,8 @@ class TrainerCheckpointCoordinator:
             )
         )
         coord.check_errors()
+        if self._remote_uploader is not None:
+            self._remote_uploader.poll()
 
         if (
             coord.attempts[plan.attempt_id].stage != SaveStage.FAILED
