@@ -69,10 +69,43 @@ from verl.workers.engine.checkpoint_lifecycle import TrainerCheckpointCoordinato
 from verl.workers.engine_workers import TrainingWorker, TrainingWorkerConfig
 from verl.workers.utils.losses import ppo_loss, value_loss
 
-DEFAULT_MODEL_PATH = os.environ.get(
-    "VERL_DUAL_ROLE_PPO_MODEL",
-    "/home/data/huangzhiwen/All_project/ROAP/models/Qwen2.5-0.5B-instruct",
-)
+DEFAULT_MODEL_PATH = os.environ.get("VERL_DUAL_ROLE_PPO_MODEL", "")
+
+
+def _create_tiny_actor_model_dir(output_dir: str) -> str:
+    """Create a self-contained tiny Qwen2 causal LM + tokenizer for CI without external weights."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import PreTrainedTokenizerFast, Qwen2Config, Qwen2ForCausalLM
+
+    torch.manual_seed(42)
+    vocab = {"<pad>": 0, "<eos>": 1, "<unk>": 2}
+    for i in range(3, 256):
+        vocab[f"tok{i}"] = i
+    tok_backend = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
+    tok_backend.pre_tokenizer = Whitespace()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=tok_backend,
+        pad_token="<pad>",
+        eos_token="<eos>",
+        unk_token="<unk>",
+    )
+    cfg = Qwen2Config(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        architectures=["Qwen2ForCausalLM"],
+        tie_word_embeddings=False,
+    )
+    model = Qwen2ForCausalLM(cfg).to(torch.bfloat16)
+    os.makedirs(output_dir, exist_ok=True)
+    model.save_pretrained(output_dir)
+    tokenizer.save_pretrained(output_dir)
+    return output_dir
 
 
 def _create_value_model_dir(language_model_path: str, output_dir: str) -> str:
@@ -341,13 +374,14 @@ def _spawn_colocated_dual_role_wgs(
 @pytest.mark.parametrize("use_spawn_writer", [False, True], ids=["pr1_thread", "pr2_spawn_pinned"])
 def test_dual_role_ppo_sdpa_symmetric_keep1_atomic_commit_and_clean_resume(tmp_path: Path, use_spawn_writer: bool):
     """Full 2/4-GPU colocated Actor+Critic PPO E2E with SDPA, symmetric keep=1, COMMIT.json, and clean resume."""
-    if not os.path.isdir(DEFAULT_MODEL_PATH):
-        pytest.skip(f"Local model not found: {DEFAULT_MODEL_PATH}")
+    actor_model_dir = DEFAULT_MODEL_PATH
+    if not actor_model_dir or not os.path.isdir(actor_model_dir):
+        actor_model_dir = _create_tiny_actor_model_dir(str(tmp_path / f"tiny_actor_spawn{int(use_spawn_writer)}"))
 
     world_size = min(torch.cuda.device_count(), int(os.environ.get("VERL_DUAL_ROLE_PPO_GPUS", "2")))
     ckpt_dir = str(tmp_path / f"dual_role_ppo_ws{world_size}_spawn{int(use_spawn_writer)}")
     critic_model_dir = str(tmp_path / f"critic_val_model_spawn{int(use_spawn_writer)}")
-    _create_value_model_dir(DEFAULT_MODEL_PATH, critic_model_dir)
+    _create_value_model_dir(actor_model_dir, critic_model_dir)
     ray_tmp = f"/tmp/ray_ppo_e2e_{os.getpid()}_{int(use_spawn_writer)}"
     shutil.rmtree(ray_tmp, ignore_errors=True)
 
@@ -365,7 +399,7 @@ def test_dual_role_ppo_sdpa_symmetric_keep1_atomic_commit_and_clean_resume(tmp_p
     ray.init(_temp_dir=ray_tmp, ignore_reinit_error=True, log_to_driver=True)
     try:
         actor_wg, critic_wg, vocab_size = _spawn_colocated_dual_role_wgs(
-            actor_model_path=DEFAULT_MODEL_PATH,
+            actor_model_path=actor_model_dir,
             critic_model_path=critic_model_dir,
             world_size=world_size,
             use_spawn_writer=use_spawn_writer,
@@ -443,7 +477,7 @@ def test_dual_role_ppo_sdpa_symmetric_keep1_atomic_commit_and_clean_resume(tmp_p
         assert latest_dir is not None and latest_dir.endswith("global_step_4"), latest_dir
 
         actor_wg2, critic_wg2, vocab_size2 = _spawn_colocated_dual_role_wgs(
-            actor_model_path=DEFAULT_MODEL_PATH,
+            actor_model_path=actor_model_dir,
             critic_model_path=critic_model_dir,
             world_size=world_size,
             use_spawn_writer=use_spawn_writer,

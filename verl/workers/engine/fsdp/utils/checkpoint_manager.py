@@ -962,13 +962,13 @@ class FSDPCheckpointManager(BaseCheckpointManager):
                 "optimizer must be provided when checkpoint_contents.save includes ['optimizer']"
             )
 
-        use_cuda = is_device_available() and torch.cuda.is_available()
-        copy_stream: Optional[torch.cuda.Stream] = None
+        use_cuda = is_device_available()
+        copy_stream: Optional[Any] = None
         if use_cuda:
             if self._copy_stream is None:
-                self._copy_stream = torch.cuda.Stream()
+                self._copy_stream = get_torch_device().Stream()
             copy_stream = self._copy_stream
-            copy_stream.wait_stream(torch.cuda.current_stream())
+            copy_stream.wait_stream(get_torch_device().current_stream())
 
         state_dict_cfg = ShardedStateDictConfig(offload_to_cpu=use_cuda)
         optim_cfg = ShardedOptimStateDictConfig(offload_to_cpu=use_cuda)
@@ -1086,9 +1086,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
         self.previous_global_step = global_step
 
         cfg_spawn = (
-            bool(self.checkpoint_config.get("use_spawn_writer", False))
-            if self.checkpoint_config is not None
-            else False
+            bool(self.checkpoint_config.get("use_spawn_writer", False)) if self.checkpoint_config is not None else False
         )
         spawn_enabled = cfg_spawn if use_spawn_writer is None else bool(use_spawn_writer)
         if spawn_enabled and write_barrier_hook is None:

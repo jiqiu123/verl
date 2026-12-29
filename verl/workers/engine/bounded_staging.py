@@ -53,6 +53,7 @@ from typing import Any, Callable, Optional
 import torch
 import torch.serialization as _torch_ser
 
+from verl.utils.distributed.device import get_torch_device, is_cuda_available
 from verl.workers.engine.checkpoint_lifecycle import (
     FileArtifactEntry,
     SaveStage,
@@ -416,6 +417,10 @@ class _StreamTensorRef:
     dtensor_spec: Any = None
 
 
+_CUDART_HOST_REGISTER_SYM = "cudaHostRegister"
+_CUDART_HOST_UNREGISTER_SYM = "cudaHostUnregister"
+
+
 class _CudaHostPinHelper:
     """Best-effort libcudart cudaHostRegister/cudaHostUnregister helper for pinned memfd DMA."""
 
@@ -433,11 +438,13 @@ class _CudaHostPinHelper:
         for lib in candidates:
             try:
                 cdll = ctypes.CDLL(lib)
-                cdll.cudaHostRegister.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]
-                cdll.cudaHostRegister.restype = ctypes.c_int
-                cdll.cudaHostUnregister.argtypes = [ctypes.c_void_p]
-                cdll.cudaHostUnregister.restype = ctypes.c_int
-                self._cudart = cdll
+                reg_fn = getattr(cdll, _CUDART_HOST_REGISTER_SYM)
+                unreg_fn = getattr(cdll, _CUDART_HOST_UNREGISTER_SYM)
+                reg_fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]
+                reg_fn.restype = ctypes.c_int
+                unreg_fn.argtypes = [ctypes.c_void_p]
+                unreg_fn.restype = ctypes.c_int
+                self._cudart = (reg_fn, unreg_fn)
                 break
             except OSError:
                 continue
@@ -446,14 +453,16 @@ class _CudaHostPinHelper:
     def pin(self, ptr: int, nbytes: int) -> bool:
         if ptr == 0 or nbytes <= 0:
             return False
-        if not (torch.cuda.is_available() and torch.cuda.is_initialized()):
+        dev = get_torch_device()
+        if not (is_cuda_available and getattr(dev, "is_initialized", lambda: True)()):
             return False
         cdll = self._ensure_loaded()
         if cdll is None:
             return False
         try:
             # cudaHostRegisterPortable = 1
-            rc = cdll.cudaHostRegister(ctypes.c_void_p(ptr), ctypes.c_size_t(nbytes), 1)
+            reg_fn, _ = cdll
+            rc = reg_fn(ctypes.c_void_p(ptr), ctypes.c_size_t(nbytes), 1)
             return rc == 0
         except OSError:
             return False
@@ -462,7 +471,8 @@ class _CudaHostPinHelper:
         if ptr == 0 or self._cudart is None:
             return
         try:
-            self._cudart.cudaHostUnregister(ctypes.c_void_p(ptr))
+            _, unreg_fn = self._cudart
+            unreg_fn(ctypes.c_void_p(ptr))
         except OSError:
             pass
 
@@ -479,7 +489,7 @@ class _RingSlot:
     mm: mmap.mmap
     mm_u8: Optional[torch.Tensor]
     capacity: int
-    cuda_pinned: bool = False
+    host_pinned: bool = False
     pin_ptr: int = 0
     in_use: bool = False
 
@@ -695,7 +705,7 @@ def estimate_tree_tensor_bytes(obj: Any) -> int:
 
 def _pack_tree_to_memfd(
     obj: Any,
-    copy_stream: Optional[torch.cuda.Stream] = None,
+    copy_stream: Optional[Any] = None,
     borrow_registry: Optional[OffloadBorrowRegistry] = None,
     borrow_prefix: str = "",
 ) -> tuple[int, int, bytes, list[ReadOnlyBorrowLease]]:
@@ -782,14 +792,14 @@ def _pack_tree_to_memfd(
         used_cuda_stream = False
         for src, off, nbytes in tensors_to_copy:
             dst_view = mm_u8[off : off + nbytes].view(src.dtype).reshape(src.shape)
-            if src.is_cuda and copy_stream is not None:
-                with torch.cuda.stream(copy_stream):
+            if src.device.type != "cpu" and copy_stream is not None:
+                with get_torch_device().stream(copy_stream):
                     dst_view.copy_(src, non_blocking=True)
                 used_cuda_stream = True
             else:
                 dst_view.copy_(src, non_blocking=False)
         if used_cuda_stream and copy_stream is not None:
-            copy_event = torch.cuda.Event()
+            copy_event = get_torch_device().Event()
             copy_event.record(copy_stream)
             copy_event.synchronize()
     except Exception:
@@ -1281,9 +1291,9 @@ class IsolatedSpawnWriter:
         self._reader_thread.start()
 
     def _destroy_slot_local(self, slot: _RingSlot) -> None:
-        if slot.cuda_pinned and slot.pin_ptr:
+        if slot.host_pinned and slot.pin_ptr:
             _CUDA_HOST_PIN.unpin(slot.pin_ptr)
-            slot.cuda_pinned = False
+            slot.host_pinned = False
             slot.pin_ptr = 0
         slot.mm_u8 = None
         gc.collect()
@@ -1316,7 +1326,7 @@ class IsolatedSpawnWriter:
             mm=mm,
             mm_u8=mm_u8,
             capacity=alloc_bytes,
-            cuda_pinned=cuda_pinned,
+            host_pinned=cuda_pinned,
             pin_ptr=pin_ptr if cuda_pinned else 0,
             in_use=True,
         )
@@ -1368,14 +1378,12 @@ class IsolatedSpawnWriter:
                 self._ring_slots[slot.slot_id] = slot
                 self._active_grants[grant.grant_id] = grant
                 self.ring_slots_created += 1
-                if slot.cuda_pinned:
+                if slot.host_pinned:
                     self.ring_slots_cuda_pinned += 1
                 cur_total = sum(s.capacity for s in self._ring_slots.values())
                 if cur_total > self.ring_peak_slot_bytes:
                     self.ring_peak_slot_bytes = cur_total
-                self._parent_conn.send(
-                    {"type": "REGISTER_SLOT", "slot_id": slot.slot_id, "capacity": slot.capacity}
-                )
+                self._parent_conn.send({"type": "REGISTER_SLOT", "slot_id": slot.slot_id, "capacity": slot.capacity})
                 reduction.send_handle(self._parent_conn, slot.fd, self.writer_pid)
             return slot, grant
         except Exception:
@@ -1398,14 +1406,12 @@ class IsolatedSpawnWriter:
             with self._lock:
                 self._ring_slots[slot.slot_id] = slot
                 self.ring_slots_created += 1
-                if slot.cuda_pinned:
+                if slot.host_pinned:
                     self.ring_slots_cuda_pinned += 1
                 cur_total = sum(s.capacity for s in self._ring_slots.values())
                 if cur_total > self.ring_peak_slot_bytes:
                     self.ring_peak_slot_bytes = cur_total
-                self._parent_conn.send(
-                    {"type": "REGISTER_SLOT", "slot_id": slot.slot_id, "capacity": slot.capacity}
-                )
+                self._parent_conn.send({"type": "REGISTER_SLOT", "slot_id": slot.slot_id, "capacity": slot.capacity})
                 reduction.send_handle(self._parent_conn, slot.fd, self.writer_pid)
             created += 1
         return created
@@ -1481,7 +1487,7 @@ class IsolatedSpawnWriter:
         rank: int = 0,
         world_size: int = 1,
         storage_domain: str = "local",
-        copy_stream: Optional[torch.cuda.Stream] = None,
+        copy_stream: Optional[Any] = None,
         borrow_registry: Optional[OffloadBorrowRegistry] = None,
         prewritten_paths: list[str] | tuple[str, ...] = (),
         json_files: list[tuple[str, Any]] | tuple[tuple[str, Any], ...] = (),
@@ -1590,10 +1596,10 @@ class IsolatedSpawnWriter:
                                 lease = borrow_registry.begin_borrow(path, t)
                                 leases.append(lease)
                                 t = lease.tensor
-                            if t.is_cuda and copy_stream is not None:
+                            if t.device.type != "cpu" and copy_stream is not None:
                                 dst_view = slot.mm_u8[off : off + nb].view(t.dtype).reshape(t.shape)
-                                with torch.cuda.stream(copy_stream):
-                                    dst_view.copy_(t, non_blocking=slot.cuda_pinned)
+                                with get_torch_device().stream(copy_stream):
+                                    dst_view.copy_(t, non_blocking=slot.host_pinned)
                                 used_cuda_stream = True
                             else:
                                 # Fast contiguous uint8 memcpy directly into pre-faulted memfd slot
@@ -1601,7 +1607,7 @@ class IsolatedSpawnWriter:
                                 slot.mm_u8[off : off + nb].copy_(src_u8, non_blocking=False)
                             chunk_entries_meta.append((key, off, nb))
                         if used_cuda_stream and copy_stream is not None:
-                            copy_event = torch.cuda.Event()
+                            copy_event = get_torch_device().Event()
                             copy_event.record(copy_stream)
                             copy_event.synchronize()
                         if borrow_registry is not None:
@@ -1697,7 +1703,7 @@ class IsolatedSpawnWriter:
         rank: int = 0,
         world_size: int = 1,
         storage_domain: str = "local",
-        copy_stream: Optional[torch.cuda.Stream] = None,
+        copy_stream: Optional[Any] = None,
         borrow_registry: Optional[OffloadBorrowRegistry] = None,
         prewritten_paths: list[str] | tuple[str, ...] = (),
         json_files: list[tuple[str, Any]] | tuple[tuple[str, Any], ...] = (),
