@@ -241,14 +241,14 @@ def _step_dual_role_ppo(actor_wg, critic_wg, data: dict, seed: int) -> tuple[dic
 def _extract_scalar_metrics(raw_metrics: dict) -> dict[str, float]:
     out: dict[str, float] = {}
     for k, v in raw_metrics.items():
-        items = v if isinstance(v, (list, tuple)) else [v]
+        items = v if isinstance(v, list | tuple) else [v]
         nums: list[float] = []
         for item in items:
             val = getattr(item, "value", item)
             if isinstance(val, torch.Tensor):
                 if val.numel() == 1:
                     nums.append(float(val.detach().item()))
-            elif isinstance(val, (int, float, np.number)):
+            elif isinstance(val, int | float | np.number):
                 nums.append(float(val))
         if nums:
             out[k] = round(float(np.mean(nums)), 6)

@@ -565,7 +565,7 @@ def _has_sharded_tensor(obj: Any) -> bool:
         return type(obj).__name__ == "ShardedTensor"
     if isinstance(obj, dict):
         return any(_has_sharded_tensor(v) for v in obj.values())
-    if isinstance(obj, (list, tuple)):
+    if isinstance(obj, list | tuple):
         return any(_has_sharded_tensor(v) for v in obj)
     return False
 
@@ -622,7 +622,7 @@ def _build_stream_plan(
             return [_visit(v, f"{path}[{i}]") for i, v in enumerate(node)]
         if isinstance(node, tuple):
             return tuple(_visit(v, f"{path}[{i}]") for i, v in enumerate(node))
-        if isinstance(node, (int, float, bool, str, bytes, type(None))):
+        if isinstance(node, int | float | bool | str | bytes | type(None)):
             return node
         return copy.deepcopy(node)
 
@@ -698,7 +698,7 @@ def estimate_tree_tensor_bytes(obj: Any) -> int:
         return obj.numel() * obj.element_size()
     if isinstance(obj, dict):
         return sum(estimate_tree_tensor_bytes(v) for v in obj.values())
-    if isinstance(obj, (list, tuple)):
+    if isinstance(obj, list | tuple):
         return sum(estimate_tree_tensor_bytes(v) for v in obj)
     return 0
 
@@ -774,7 +774,7 @@ def _pack_tree_to_memfd(
             return [_visit(v, f"{path}[{i}]") for i, v in enumerate(node)]
         if isinstance(node, tuple):
             return tuple(_visit(v, f"{path}[{i}]") for i, v in enumerate(node))
-        if isinstance(node, (int, float, bool, str, bytes, type(None))):
+        if isinstance(node, int | float | bool | str | bytes | type(None)):
             return node
         return copy.deepcopy(node)
 
