@@ -621,3 +621,37 @@ def test_attempt_cleanup_is_confined_to_private_staging(tmp_path):
         (tmp_path / ".staging/existing").mkdir()
         with pytest.raises(FileExistsError):
             coord.create_attempt(1, (), attempt_id="existing")
+
+
+def test_recovered_publication_is_pinned_once_before_remote_upload(tmp_path, monkeypatch):
+    root = str(tmp_path)
+    uploads = []
+    with CheckpointCoordinator(root, max_ckpt_to_keep=1, async_error_policy="log_and_keep_last") as coord:
+
+        def start_upload(step, path):
+            assert path == str(tmp_path / f"global_step_{step}")
+            assert lifecycle.read_commit_manifest(path)["global_step"] == step
+            coord.pin_for_remote_upload(step)
+            uploads.append(step)
+
+        coord.set_on_local_commit(start_upload)
+        fsync = lifecycle.fsync_dir
+
+        def fail_root(path):
+            if path == root:
+                raise OSError(errno.EIO, "root fsync failed")
+            fsync(path)
+
+        receipt = _actor_receipt(coord, 1)
+        with monkeypatch.context() as patch:
+            patch.setattr(lifecycle, "fsync_dir", fail_root)
+            assert coord.record_receipt(receipt) == SaveStage.FAILED
+            assert not uploads
+        assert coord.record_receipt(_actor_receipt(coord, 2)) == SaveStage.COMMITTED
+        assert uploads == [1, 2]
+        assert coord.remote_pinned_steps == {1, 2}
+        assert (tmp_path / "global_step_1").exists()
+        coord.complete_remote_upload(1, success=True)
+        assert not (tmp_path / "global_step_1").exists()
+        coord.complete_remote_upload(2, success=True)
+        assert uploads == [1, 2]
