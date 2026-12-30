@@ -122,7 +122,7 @@ def _compare_state_dicts_byte_exact(sd_a: dict, sd_b: dict, prefix: str = "") ->
         elif isinstance(va, dict):
             assert isinstance(vb, dict), f"dict mismatch at {path}"
             checked += _compare_state_dicts_byte_exact(va, vb, prefix=path)
-        elif isinstance(va, (list, tuple)):
+        elif isinstance(va, list | tuple):
             assert len(va) == len(vb), f"seq len mismatch at {path}"
             for i, (xa, xb) in enumerate(zip(va, vb, strict=True)):
                 if isinstance(xa, dict):
@@ -133,7 +133,7 @@ def _compare_state_dicts_byte_exact(sd_a: dict, sd_b: dict, prefix: str = "") ->
                 elif isinstance(xa, np.ndarray):
                     assert np.array_equal(xa, xb), f"ndarray mismatch at {path}[{i}]"
                     checked += 1
-                elif isinstance(xa, (list, tuple)):
+                elif isinstance(xa, list | tuple):
                     checked += _compare_state_dicts_byte_exact({"_": xa}, {"_": xb}, prefix=f"{path}[{i}]")
                 else:
                     assert xa == xb, f"Value mismatch at {path}[{i}]: {xa} vs {xb}"

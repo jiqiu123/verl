@@ -621,7 +621,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             return [self._freeze_object_to_cpu(v, copy_stream) for v in obj]
         if isinstance(obj, tuple):
             return tuple(self._freeze_object_to_cpu(v, copy_stream) for v in obj)
-        if isinstance(obj, (int, float, bool, str, bytes, type(None))):
+        if isinstance(obj, int | float | bool | str | bytes | type(None)):
             return obj
         return copy.deepcopy(obj)
 
